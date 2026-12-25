@@ -4,6 +4,19 @@ All notable changes to **Nioh 3 Katana Custom Skills Mod** will be documented in
 
 ---
 
+## [v1.0.1] - 文档与使用前安全注意事项完善 (Documentation & Safety Guide Update)
+
+### 📖 文档更新 / Documentation
+- 在 `README.md` 与随压缩包分发的 `docs/USAGE_RELEASE.txt`（`使用说明.txt`）顶部新增醒目的 **「使用前必看注意事项（安全与避坑清单）」**，集中覆盖 6 项高频问题：
+  1. 关闭游戏后先备份存档，并给出带 `pre-restore` 自动保险快照与 SHA-256 校验的精确存档还原命令；
+  2. 明确区分 **游戏内离线模式（必须）** 与 **Steam 客户端离线模式（非强制、推荐双重保险）**，并补充恢复联机前的完整卸载检查步骤；
+  3. 提醒务必先完整解压压缩包后再运行 `.bat`，切勿在压缩软件预览窗口中直接双击；
+  4. 提醒安装、卸载与保存配置后需重启《仁王 3》生效；
+  5. 明确标注 5 个独立新武技与四方斩内存自动解锁、「天风·极速改」需拥有并装备 DLC 2 武技「天风」、「巨型突刺」免解锁开箱即用；
+  6. 补充 `plugins\dinput8_loader.log` 缺失时的 Windows Defender / 杀毒软件白名单排查指引。
+
+---
+
 ## [v1.0.0] - 首次开源正式版 (Initial Open-Source Release)
 
 ### ⚔️ 8 大太刀武技与招式强化 / 8 Katana Custom Skills & Enhancements
