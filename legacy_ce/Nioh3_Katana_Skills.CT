@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<CheatTable CheatEngineTableVersion="45">
+  <CheatEntries>
+    <CheatEntry>
+      <ID>1</ID>
+      <Description>"[状态监控] 当前动作 ID (CurrentActionID)"</Description>
+      <VariableType>4 Bytes</VariableType>
+      <Address>katana_hook_ctrl+20</Address>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>2</ID>
+      <Description>"[状态监控] 新武技触发计数 (OverrideCount)"</Description>
+      <VariableType>8 Bytes</VariableType>
+      <Address>katana_hook_ctrl+28</Address>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>3</ID>
+      <Description>"[武技1] 四方斩·三段直放 (LB + X) 开关"</Description>
+      <VariableType>4 Bytes</VariableType>
+      <Address>katana_hook_ctrl+04</Address>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>4</ID>
+      <Description>"[武技2] 巨型突刺 (燕返二 -&gt; Y) 开关"</Description>
+      <VariableType>4 Bytes</VariableType>
+      <Address>katana_hook_ctrl+14</Address>
+    </CheatEntry>
+  </CheatEntries>
+  <LuaScript>
+local function readable(root)
+  if type(root) ~= "string" or root == "" then return end
+  root = root:gsub("/", "\\"):gsub("\\+$", "") .. "\\"
+  local f = io.open(root .. "ce\\katana_init.lua", "rb")
+  if f then f:close() return root end
+end
+local rootDir = readable(TrainerOrigin)
+if not rootDir then
+  local d = createOpenDialog(nil)
+  d.Title = "请选择工作台 ce 文件夹中的 katana_init.lua"
+  d.Filter = "katana_init.lua|katana_init.lua"
+  local path = d.execute() and d.FileName
+  d.destroy()
+  if not path then return end
+  local root, folder, file = path:gsub("/", "\\"):match("^(.*\\)([^\\]+)\\([^\\]+)$")
+  if root and folder:lower() == "ce" and file:lower() == "katana_init.lua" then
+    rootDir = readable(root)
+  end
+  if not rootDir then error("无法定位 ce\\katana_init.lua") end
+end
+_G.NIOH3_KATANA_ROOT = rootDir
+dofile(rootDir .. "ce\\katana_init.lua")
+  </LuaScript>
+</CheatTable>

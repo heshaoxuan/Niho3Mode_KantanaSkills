@@ -1,0 +1,17 @@
+backups/
+downloads/
+dist/
+release_out/
+config/katana_skills.json
+legacy_ce/config/katana_skills.json
+tools/fast_probe.exe
+**/__pycache__/
+*.pyc
+*.pyo
+*.obj
+*.exp
+*.lib
+*.pdb
+*.log
+*.tmp
+*.bak

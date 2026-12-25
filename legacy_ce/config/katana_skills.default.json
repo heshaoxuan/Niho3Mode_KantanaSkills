@@ -1,0 +1,68 @@
+{
+  "version": "0.1.0",
+  "process_candidates": [
+    "nioh3.exe",
+    "NIOH3.exe",
+    "Nioh3.exe"
+  ],
+  "pointers": {
+    "manual_action_id_addr": "",
+    "action_writer_addr": "",
+    "action_writer_aob": "",
+    "comp_reg": "rcx",
+    "action_reg": "edx",
+    "orig_insn_bytes": "",
+    "action_id_offset": 0,
+    "requested_action_id_offset": -1,
+    "action_time_offset": -1,
+    "stance_offset": -1,
+    "stance_values": {
+      "high": 0,
+      "mid": 1,
+      "low": 2
+    }
+  },
+  "action_ids": {
+    "idle": -1,
+    "engetsuken_start": -1,
+    "engetsuken_spin": -1,
+    "shihogiri_slash": -1,
+    "swallow_wing_1": -1,
+    "swallow_wing_2": -1,
+    "yasha_charge": -1,
+    "yasha_thrust": -1,
+    "carrier_high_lb_x": -1,
+    "carrier_mid_lb_x": -1,
+    "carrier_low_lb_x": -1
+  },
+  "skill_slot_table": {
+    "shihogiri_skill_id": -1,
+    "slot_high_lb_x_addr": "",
+    "slot_mid_lb_x_addr": "",
+    "slot_low_lb_x_addr": ""
+  },
+  "skills": {
+    "shihogiri_direct": {
+      "display_name": "四方斩·三段直放",
+      "enabled": true,
+      "trigger": "LB+X",
+      "mode": "auto",
+      "stances": {
+        "high": true,
+        "mid": true,
+        "low": true
+      }
+    },
+    "giant_thrust": {
+      "display_name": "巨型突刺",
+      "enabled": true,
+      "trigger": "Y",
+      "instant_thrust": true,
+      "cancel_window_min_ms": 200,
+      "cancel_window_max_ms": 1100,
+      "preinput_buffer_ms": 120,
+      "linger_after_exit_ms": 100,
+      "override_ttl_ms": 350
+    }
+  }
+}

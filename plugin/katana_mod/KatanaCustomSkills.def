@@ -1,0 +1,3 @@
+LIBRARY KatanaCustomSkills
+EXPORTS
+    nioh3_plugin_initialize @1
