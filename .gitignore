@@ -2,6 +2,7 @@ backups/
 downloads/
 dist/
 release_out/
+rsi/
 config/katana_skills.json
 legacy_ce/config/katana_skills.json
 tools/fast_probe.exe
