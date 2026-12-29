@@ -48,17 +48,17 @@ $Script:SkillSchemas = @(
         Title       = '四方斩·三段直放'
         Badge       = '槽位优化'
         BadgeColor  = '#38BDF8'
-        EquipSlot   = '武技自定义 → 太刀 → 防御+轻攻击 (LB+X) 或 长按重攻击 (长按Y)'
-        InputMethod = '默认：按住防御 (LB / E) + 轻攻击 (X / 左键)（可在下方改成长按 Y）'
+        EquipSlot   = '自定义武技 → 太刀 → 组合操作武技 1 或长按重攻击'
+        InputMethod = '默认使用组合操作武技 1 (经典 LB+X / 键鼠见游戏内提示)'
         Description = '无需圆月剑前置派生，直接释放原生「四方斩」四连斩（0x6339），支持上/中/下三段架势，并自动修复琢技红字与武技伤害词条加成。'
         Groups      = @(
             [ordered]@{
                 Title  = '基础槽位与架势'
                 Fields = @(
                     @{ Key='Enabled'; Type='bool'; Default=$true; Label='启用四方斩·三段直放'; Hint='开启后四方斩可直接在太刀武技自定义槽位装备并释放'; Aliases=@('shihogirienabled'); IsMaster=$true }
-                    @{ Key='CommandSlot'; Type='enumHex'; Width=2; Default=0x28; Label='指令槽位'; Hint='决定在游戏武技自定义中的装备与出招方式'; Aliases=@('shihogiricommandslot'); Options=@(
-                        @{ Value=0x28; Label='0x28 — LB + X (防御+轻攻击 / E+左键，默认)' }
-                        @{ Value=0x03; Label='0x03 — 长按 Y (长按重攻击 / 长按右键)' }
+                    @{ Key='CommandSlot'; Type='enumHex'; Width=2; Default=0x28; Label='指令槽位'; Hint='方案 A 和键鼠请按「自定义武技」中对应槽位旁显示的按键'; Aliases=@('shihogiricommandslot'); Options=@(
+                        @{ Value=0x28; Label='0x28 — 组合操作武技 1 (经典 LB+X / 键鼠见游戏内提示)（默认）' }
+                        @{ Value=0x03; Label='0x03 — 长按重攻击 (长按 Y)' }
                     ) }
                     @{ Key='AllowHighStance'; Type='bool'; Default=$true; Label='允许上段装备'; Hint='允许在上段架势装备此武技'; Aliases=@() }
                     @{ Key='AllowMidStance';  Type='bool'; Default=$true; Label='允许中段装备'; Hint='允许在中段架势装备此武技'; Aliases=@() }
@@ -80,15 +80,15 @@ $Script:SkillSchemas = @(
         Title       = '巨型突刺'
         Badge       = '燕返派生'
         BadgeColor  = '#FB923C'
-        EquipSlot   = '被动派生（太刀装备「燕返·二」或「燕返·一」即可触发）'
-        InputMethod = '燕返后跳动作期间按下 重攻击 (Y / 右键) 立即取消并突进刺击'
+        EquipSlot   = '太刀「燕返·二」（轻装，默认）或「燕返·一」（需开启）'
+        InputMethod = '燕返后空翻期间按重攻击，立即取消并突进刺击'
         Description = '在燕返后跳窗口中无缝派生「夜叉一文字·连」零蓄力高速突刺，极大提升中距离追击与收割节奏。'
         Groups      = @(
             [ordered]@{
                 Title  = '触发条件与派生目标'
                 Fields = @(
                     @{ Key='Enabled'; Type='bool'; Default=$true; Label='启用巨型突刺'; Hint='开启燕返后跳接重攻击的突刺派生'; Aliases=@('giantthrustenabled'); IsMaster=$true }
-                    @{ Key='EnableOnTsubame2'; Type='bool'; Default=$true; Label='燕返·二 (0x630F) 触发'; Hint='在「燕返·二」后跳期间允许按 Y 派生突刺'; Aliases=@() }
+                    @{ Key='EnableOnTsubame2'; Type='bool'; Default=$true; Label='燕返·二 (0x630F) 触发'; Hint='在「燕返·二」后跳期间允许按重攻击派生突刺'; Aliases=@() }
                     @{ Key='EnableOnTsubame1'; Type='bool'; Default=$false; Label='燕返·一 (0x630D) 触发'; Hint='同时允许在基础「燕返·一」后跳期间派生突刺'; Aliases=@() }
                     @{ Key='TargetActionId'; Type='enumHex'; Width=4; Default=0x6404; AllowCustomHex=$true; Label='派生突刺动作'; Hint='选择燕返后接续的突刺招式版本'; Aliases=@('action','giantthrustaction','targetaction'); Options=@(
                         @{ Value=0x6404; Label='0x6404 — 夜叉一文字·连 (默认推荐，零蓄力突进)' }
@@ -143,14 +143,14 @@ $Script:SkillSchemas = @(
         Title       = '龙闪'
         Badge       = '独立新武技'
         BadgeColor  = '#F59E0B'
-        EquipSlot   = '武技自定义 → 太刀 → 轻攻击派生槽位（轻攻击 → LB+X，槽位 0x23）'
-        InputMethod = '任意轻攻击后 → 按住防御 (LB / E) + 轻攻击 (X / 左键)'
+        EquipSlot   = '自定义武技 → 太刀 → 速攻击 -> 组合操作武技 1（槽位 0x23）'
+        InputMethod = '速攻击后接组合操作武技 1 (经典 LB+X / 方案 A 和键鼠见游戏内提示)'
         Description = '独立新武技（0xD701）：极速向前突进破突，命中后瞬移至敌人背后并面向后背释放超大范围斩钉截铁五连斩；未命中则原地释放。原版斩钉截铁完全不受影响。'
         Groups      = @(
             [ordered]@{
                 Title  = '开关、架势与自动解锁'
                 Fields = @(
-                    @{ Key='Enabled'; Type='bool'; Default=$true; Label='启用独立武技「龙闪」'; Hint='在轻攻击派生槽位注册独立新武技「龙闪」'; Aliases=@('dragonflashenabled'); IsMaster=$true }
+                    @{ Key='Enabled'; Type='bool'; Default=$true; Label='启用独立武技「龙闪」'; Hint='在速攻击派生槽位注册独立新武技「龙闪」'; Aliases=@('dragonflashenabled'); IsMaster=$true }
                     @{ Key='AllowHighStance'; Type='bool'; Default=$true; Label='允许上段装备'; Hint='允许在上段架势装备「龙闪」'; Aliases=@() }
                     @{ Key='AllowMidStance';  Type='bool'; Default=$true; Label='允许中段装备'; Hint='允许在中段架势装备「龙闪」'; Aliases=@() }
                     @{ Key='AllowLowStance';  Type='bool'; Default=$true; Label='允许下段装备'; Hint='允许在下段架势装备「龙闪」'; Aliases=@() }
@@ -184,17 +184,17 @@ $Script:SkillSchemas = @(
         Title       = '苇名流·一字斩'
         Badge       = '独立新武技'
         BadgeColor  = '#F59E0B'
-        EquipSlot   = '武技自定义 → 太刀 → 上段（可选中/下段）长按重攻击 (长按Y，槽位 0x03)'
-        InputMethod = '上段架势下 长按重攻击 (长按 Y / 长按右键)'
+        EquipSlot   = '自定义武技 → 太刀 → 上段（可选中/下段）→ 长按重攻击（槽位 0x03）'
+        InputMethod = '默认在上段长按重攻击 (长按 Y)，方案 A 和键鼠以游戏内槽位提示为准'
         Description = '独立新武技（0xD703）：直放上挑接重劈二连斩（0x6407），伤害与琢技加成比肩满蓄无想剑；中段原版暗影剑→暗影朗月派生完全不受影响。'
         Groups      = @(
             [ordered]@{
                 Title  = '开关、架势与自动解锁'
                 Fields = @(
                     @{ Key='Enabled'; Type='bool'; Default=$true; Label='启用独立武技「苇名流·一字斩」'; Hint='注册独立新武技「苇名流 - 一字斩」'; Aliases=@('ashinaichimonjienabled'); IsMaster=$true }
-                    @{ Key='AllowHighStance'; Type='bool'; Default=$true;  Label='允许上段装备'; Hint='默认在上段长按 Y 槽位装备'; Aliases=@() }
-                    @{ Key='AllowMidStance';  Type='bool'; Default=$false; Label='允许中段装备'; Hint='中段长按 Y 默认留给原版槽位，需要时可勾选开启'; Aliases=@() }
-                    @{ Key='AllowLowStance';  Type='bool'; Default=$false; Label='允许下段装备'; Hint='下段长按 Y 默认关闭，需要时可勾选开启'; Aliases=@() }
+                    @{ Key='AllowHighStance'; Type='bool'; Default=$true;  Label='允许上段装备'; Hint='默认在上段「长按重攻击」槽位装备'; Aliases=@() }
+                    @{ Key='AllowMidStance';  Type='bool'; Default=$false; Label='允许中段装备'; Hint='中段「长按重攻击」默认留给原版武技，需要时可勾选开启'; Aliases=@() }
+                    @{ Key='AllowLowStance';  Type='bool'; Default=$false; Label='允许下段装备'; Hint='下段「长按重攻击」默认关闭，需要时可勾选开启'; Aliases=@() }
                     @{ Key='AutoUnlock';      Type='bool'; Default=$true;  Label='内存中自动解锁'; Hint='无需刷技能书且不污染存档，进入游戏立即可用'; Aliases=@() }
                 )
             }
@@ -215,18 +215,18 @@ $Script:SkillSchemas = @(
         Title       = '五大轮转'
         Badge       = '独立新武技'
         BadgeColor  = '#F59E0B'
-        EquipSlot   = '武技自定义 → 太刀 → 防御+轻攻击 (LB+X) / 防御+重攻击 (LB+Y) / 长按Y'
-        InputMethod = '默认：按住防御 (LB / E) + 轻攻击 (X / 左键)（可在下方自由更换槽位）'
+        EquipSlot   = '自定义武技 → 太刀 → 组合操作武技 1 / 2 或长按重攻击'
+        InputMethod = '默认使用组合操作武技 1 (经典 LB+X / 键鼠见游戏内提示)'
         Description = '独立新武技（0xD702）：从双刀完整移植至太刀，复用原版动作时间轴并将左手判定重映射到太刀，旋转连斩并触发五行属性攻势。'
         Groups      = @(
             [ordered]@{
                 Title  = '开关、指令槽位与架势'
                 Fields = @(
                     @{ Key='Enabled'; Type='bool'; Default=$true; Label='启用独立武技「五大轮转」'; Hint='在太刀武技列表中注册跨武器移植的「五大轮转」'; Aliases=@('godairintenenabled'); IsMaster=$true }
-                    @{ Key='CommandSlot'; Type='enumHex'; Width=2; Default=0x28; Label='指令槽位'; Hint='可按个人习惯自由分配到 LB+X、LB+Y 或长按 Y'; Aliases=@('godairintencommandslot'); Options=@(
-                        @{ Value=0x28; Label='0x28 — LB + X (防御+轻攻击 / E+左键，默认)' }
-                        @{ Value=0x31; Label='0x31 — LB + Y (防御+重攻击 / E+右键)' }
-                        @{ Value=0x03; Label='0x03 — 长按 Y (长按重攻击 / 长按右键)' }
+                    @{ Key='CommandSlot'; Type='enumHex'; Width=2; Default=0x28; Label='指令槽位'; Hint='方案 A 和键鼠请按「自定义武技」中对应槽位旁显示的按键'; Aliases=@('godairintencommandslot'); Options=@(
+                        @{ Value=0x28; Label='0x28 — 组合操作武技 1 (经典 LB+X / 键鼠见游戏内提示)（默认）' }
+                        @{ Value=0x31; Label='0x31 — 组合操作武技 2 (经典 LB+Y / 键鼠见游戏内提示)' }
+                        @{ Value=0x03; Label='0x03 — 长按重攻击 (长按 Y)' }
                     ) }
                     @{ Key='AllowHighStance'; Type='bool'; Default=$true; Label='允许上段装备'; Hint='允许在上段架势装备「五大轮转」'; Aliases=@() }
                     @{ Key='AllowMidStance';  Type='bool'; Default=$true; Label='允许中段装备'; Hint='允许在中段架势装备「五大轮转」'; Aliases=@() }
@@ -249,14 +249,14 @@ $Script:SkillSchemas = @(
         Title       = '紫雷总卷'
         Badge       = 'Boss 绝技'
         BadgeColor  = '#C084FC'
-        EquipSlot   = '武技自定义 → 太刀 → 上/中/下段 防御+重攻击 (LB+Y，槽位 0x31)'
-        InputMethod = '按住防御 (LB / E) + 重攻击 (Y / 右键)'
+        EquipSlot   = '自定义武技 → 太刀 → 上/中/下段 组合操作武技 2（槽位 0x31）'
+        InputMethod = '组合操作武技 2 (经典 LB+Y / 键鼠见游戏内提示)，方案 A 以槽位旁按键为准'
         Description = '独立新武技（0xD704）：实时动态加载德川国松 Boss 原版动作与特效，向四周三连挥砍唤起紫雷裂纹，怒吼召唤紫色落雷风暴轰击全场。不影响原版总卷。'
         Groups      = @(
             [ordered]@{
                 Title  = '开关、架势与自动解锁'
                 Fields = @(
-                    @{ Key='Enabled'; Type='bool'; Default=$true; Label='启用独立武技「紫雷总卷」'; Hint='在 LB+Y 槽位注册德川国松绝技「紫雷总卷」'; Aliases=@('purplethunderenabled'); IsMaster=$true }
+                    @{ Key='Enabled'; Type='bool'; Default=$true; Label='启用独立武技「紫雷总卷」'; Hint='在组合操作武技 2 槽位注册德川国松绝技「紫雷总卷」'; Aliases=@('purplethunderenabled'); IsMaster=$true }
                     @{ Key='AllowHighStance'; Type='bool'; Default=$true; Label='允许上段装备'; Hint='允许在上段架势装备「紫雷总卷」'; Aliases=@() }
                     @{ Key='AllowMidStance';  Type='bool'; Default=$true; Label='允许中段装备'; Hint='允许在中段架势装备「紫雷总卷」'; Aliases=@() }
                     @{ Key='AllowLowStance';  Type='bool'; Default=$true; Label='允许下段装备'; Hint='允许在下段架势装备「紫雷总卷」'; Aliases=@() }
@@ -282,14 +282,14 @@ $Script:SkillSchemas = @(
         Title       = '瞬步·泽雾'
         Badge       = '独立新武技'
         BadgeColor  = '#F59E0B'
-        EquipSlot   = '武技自定义 → 太刀 → 上/中/下段 防御+重攻击 (LB+Y，槽位 0x31)'
-        InputMethod = '按住防御 (LB / E) + 重攻击 (Y / 右键)'
+        EquipSlot   = '自定义武技 → 太刀 → 上/中/下段 组合操作武技 2（槽位 0x31）'
+        InputMethod = '组合操作武技 2 (经典 LB+Y / 键鼠见游戏内提示)，方案 A 以槽位旁按键为准'
         Description = '独立新武技（0xD705）：直放秘剑·泽雾疾步突进段。空挥不收刀可高速赶路；命中人形触发原版泽雾控制，命中妖怪/霸体 Boss 触发大范围延迟空间二连斩。原版泽雾不受影响。'
         Groups      = @(
             [ordered]@{
                 Title  = '开关、架势与自动解锁'
                 Fields = @(
-                    @{ Key='Enabled'; Type='bool'; Default=$true; Label='启用独立武技「瞬步·泽雾」'; Hint='在 LB+Y 槽位注册独立疾步突进武技「瞬步·泽雾」'; Aliases=@('sawagiridashenabled'); IsMaster=$true }
+                    @{ Key='Enabled'; Type='bool'; Default=$true; Label='启用独立武技「瞬步·泽雾」'; Hint='在组合操作武技 2 槽位注册独立疾步突进武技「瞬步·泽雾」'; Aliases=@('sawagiridashenabled'); IsMaster=$true }
                     @{ Key='AllowHighStance'; Type='bool'; Default=$true; Label='允许上段装备'; Hint='允许在上段架势装备「瞬步·泽雾」'; Aliases=@() }
                     @{ Key='AllowMidStance';  Type='bool'; Default=$true; Label='允许中段装备'; Hint='允许在中段架势装备「瞬步·泽雾」'; Aliases=@() }
                     @{ Key='AllowLowStance';  Type='bool'; Default=$true; Label='允许下段装备'; Hint='允许在下段架势装备「瞬步·泽雾」'; Aliases=@() }

@@ -576,6 +576,7 @@ private:
     bool installed_ = false;
 };
 
+inline constexpr size_t kExtendedParamCapacity = 5120;
 inline constexpr uint32_t kC4RowStride = 0xC4;
 inline constexpr uint32_t kF0RowStride = 0xF0;
 inline constexpr uint32_t kD20Size = 0x150;
@@ -584,6 +585,7 @@ inline constexpr uint32_t kTransRowSize = 0x80;
 inline constexpr uint32_t kAttackRowSize = 0xC0;
 inline constexpr uint16_t kSkillKeyShihogiri = 0x4743;
 inline constexpr uint16_t kSkillKeyEngetsuken = 0x578B;
+inline constexpr uint16_t kSkillKeyEngetsukenFollowup = 0x40BA;
 inline constexpr uint16_t kSkillKeyYasha = 0x711C;
 inline constexpr uint16_t kSkillKeyYashaRen = 0x058E;
 inline constexpr uint16_t kSkillKeyTenpu = 0x43A7;
@@ -674,6 +676,7 @@ struct C4Backup {
     uint32_t flags = 0;
     uint32_t slot1 = 0;
     uint32_t slot2 = 0;
+    uint16_t prereq = 0;
     uint8_t high = 0;
     uint8_t mid = 0;
     uint8_t low = 0;
@@ -744,7 +747,7 @@ inline uint16_t InsertRowPtrs(const uint64_t* origPtrs, uint16_t origCnt, size_t
 inline bool PatchC4ShihogiriRow(uint8_t* c4Header, const ModConfig& cfg, C4Backup& outBackup) {
     if (!c4Header) return false;
     const uint32_t count = detail::ReadField<uint32_t>(c4Header + 4);
-    if (count < 1 || count > 5000) return false;
+    if (count < 1 || count > kExtendedParamCapacity) return false;
 
     for (uint32_t i = 0; i < count; ++i) {
         uint8_t* row = c4Header + 8 + i * kC4RowStride;
@@ -754,6 +757,7 @@ inline bool PatchC4ShihogiriRow(uint8_t* c4Header, const ModConfig& cfg, C4Backu
         if (!outBackup.valid) {
             outBackup.row = row;
             outBackup.flags = detail::ReadField<uint32_t>(row + 0x1C);
+            outBackup.prereq = detail::ReadField<uint16_t>(row + 0x20);
             outBackup.slot1 = detail::ReadField<uint32_t>(row + 0x2C);
             outBackup.slot2 = detail::ReadField<uint32_t>(row + 0x30);
             outBackup.high = row[0xBA];
@@ -763,6 +767,7 @@ inline bool PatchC4ShihogiriRow(uint8_t* c4Header, const ModConfig& cfg, C4Backu
         }
 
         detail::WriteU32(row + 0x1C, 0x00100404u);
+        detail::WriteU16(row + 0x20, 0);
         detail::WriteU32(row + 0x2C, cfg.shihogiriCommandSlot);
         detail::WriteU32(row + 0x30, cfg.shihogiriCommandSlot);
         row[0xBA] = cfg.allowHighStance ? 1 : 0;
@@ -855,7 +860,7 @@ inline uint16_t BuildTsubamePtrArray(const uint64_t* origPtrs, uint16_t origCnt,
 inline bool PatchShihogiriTakumiKey(uint8_t* d20) {
     if (!d20) return false;
     const uint32_t cur = detail::ReadField<uint32_t>(d20 + 0xDC);
-    if (cur != kSkillKeyEngetsuken) return false;
+    if (cur != kSkillKeyEngetsuken && cur != kSkillKeyEngetsukenFollowup) return false;
     detail::WriteU32(d20 + 0xDC, kSkillKeyShihogiri);
     return true;
 }
@@ -1039,6 +1044,7 @@ inline bool RestoreParamTableBackup(ParamTableRestoreBackup& backup) {
 inline bool RestoreC4RowBackup(C4Backup& backup) {
     if (!backup.valid || !backup.row) return false;
     detail::WriteU32(backup.row + 0x1C, backup.flags);
+    detail::WriteU16(backup.row + 0x20, backup.prereq);
     detail::WriteU32(backup.row + 0x2C, backup.slot1);
     detail::WriteU32(backup.row + 0x30, backup.slot2);
     backup.row[0xBA] = backup.high;
@@ -1433,9 +1439,9 @@ inline bool AppendCustomC4Skill(uint8_t* c4Buf, size_t bufSize, uint16_t skillKe
                                 uint16_t preferredTemplateKey, uint16_t fallbackTemplateKey,
                                 uint32_t commandSlot, bool hi, bool mid, bool lo,
                                 uint32_t* outRowIndex) {
-    if (!c4Buf) return false;
+    if (!c4Buf || bufSize < 8) return false;
     const uint32_t count = detail::ReadField<uint32_t>(c4Buf + 4);
-    if (count < 1 || count > 5000) return false;
+    if (count < 1 || count > kExtendedParamCapacity || 8u + count * kC4RowStride > bufSize) return false;
 
     const uint8_t* templateRow = nullptr;
     uint32_t existingIdx = UINT32_MAX;
@@ -1472,7 +1478,7 @@ inline bool AppendCustomC4Skill(uint8_t* c4Buf, size_t bufSize, uint16_t skillKe
         return true;
     }
 
-    if (!templateRow) return false;
+    if (!templateRow || count == kExtendedParamCapacity) return false;
     const size_t newBytes = 8u + static_cast<size_t>(count + 1u) * kC4RowStride;
     if (newBytes > bufSize) return false;
     uint8_t* newRow = c4Buf + 8u + static_cast<size_t>(count) * kC4RowStride;
@@ -1489,10 +1495,12 @@ inline bool AppendCustomSkillTextEntry(uint8_t* stBuf, size_t stBufSize,
                                        uint16_t fallbackTemplateKey, bool keepSourceTextIds,
                                        uint32_t customNameId, uint32_t customDescId,
                                        uint32_t* outRowIndex) {
-    if (!stBuf || !sortedPtrs || !ioPtrCount) return false;
+    if (!stBuf || stBufSize < 8 || !sortedPtrs || !ioPtrCount) return false;
     const uint32_t count = detail::ReadField<uint32_t>(stBuf + 4);
     const size_t ptrCount = *ioPtrCount;
-    if (count < 1 || count > 5000 || ptrCount + 1u > ptrCap) return false;
+    if (count < 1 || count >= kExtendedParamCapacity || ptrCount >= ptrCap) return false;
+    const size_t newBytes = 8u + static_cast<size_t>(count + 1u) * kSkillTextEntrySize;
+    if (newBytes > stBufSize) return false;
 
     const uint8_t* cloneEntry = nullptr;
     const uint8_t* fallbackEntry = nullptr;
@@ -1505,9 +1513,6 @@ inline bool AppendCustomSkillTextEntry(uint8_t* stBuf, size_t stBufSize,
     }
     const uint8_t* srcEntry = cloneEntry ? cloneEntry : fallbackEntry;
     if (!srcEntry) return false;
-
-    const size_t newBytes = 8u + static_cast<size_t>(count + 1u) * kSkillTextEntrySize;
-    if (newBytes > stBufSize) return false;
 
     uint8_t* newEntry = stBuf + 8u + static_cast<size_t>(count) * kSkillTextEntrySize;
     std::memcpy(newEntry, srcEntry, kSkillTextEntrySize);
@@ -1688,6 +1693,7 @@ inline bool PatchC4DragonFlashRow(uint8_t* c4Header, const ModConfig& cfg, C4Bac
         if (!outBackup.valid) {
             outBackup.row = row;
             outBackup.flags = detail::ReadField<uint32_t>(row + 0x1C);
+            outBackup.prereq = detail::ReadField<uint16_t>(row + 0x20);
             outBackup.slot1 = detail::ReadField<uint32_t>(row + 0x2C);
             outBackup.slot2 = detail::ReadField<uint32_t>(row + 0x30);
             outBackup.high = row[0xBA];
@@ -1717,6 +1723,7 @@ inline bool PatchC4AshinaIchimonjiRow(uint8_t* c4Header, const ModConfig& cfg, C
         if (!outBackup.valid) {
             outBackup.row = row;
             outBackup.flags = detail::ReadField<uint32_t>(row + 0x1C);
+            outBackup.prereq = detail::ReadField<uint16_t>(row + 0x20);
             outBackup.slot1 = detail::ReadField<uint32_t>(row + 0x2C);
             outBackup.slot2 = detail::ReadField<uint32_t>(row + 0x30);
             outBackup.high = row[0xBA];

@@ -16,7 +16,10 @@ constexpr unsigned kScanAttempts = 480;
 HMODULE g_SelfModule = nullptr;
 std::atomic<bool> g_stopFlag{false};
 std::atomic<bool> g_shuttingDown{false};
-std::atomic<bool> g_paramTablesRestored{false};
+SRWLOCK g_paramLock = SRWLOCK_INIT;
+bool g_paramTablesPaused = false; // Protected with the backups by g_paramLock.
+std::atomic<HHOOK> g_wndHook{nullptr};
+std::atomic<HWND> g_retiringHwnd{nullptr};
 std::atomic<HWND> g_gameHwnd{nullptr};
 ModConfig g_cfg;
 C4Backup g_c4BackupShihogiri;
@@ -85,8 +88,8 @@ constexpr char kAobActorTeleportPos[] =
 
 constexpr char kAobActorSyncRot[] =
     "40 53 48 83 EC 20 48 8B 99 B0 03 00 00 33 C0 48 85 DB 74 2F "
-    "48 8B 4B 50 48 85 C9 74 26 89 81 A4 15 00 00 89 81 E8 1A 00 00 "
-    "89 81 F8 1A 00 00 C6";
+    "48 8B 4B 50 48 85 C9 74 26 89 81 A4 15 00 00 89 81 ?? 1A 00 00 "
+    "89 81 ?? 1A 00 00 C6";
 
 constexpr char kAobWorldRaycast[] =
     "48 83 EC 48 48 8B 84 24 80 00 00 00 48 89 44 24 38 "
@@ -172,9 +175,9 @@ struct ThrustRows {
 };
 
 // The game's transition, attack, C4 and SkillText tables retain these addresses across watcher ticks.
-alignas(16) uint8_t g_ExtendedC4Buf[8 + 2048 * kC4RowStride];
-alignas(16) uint8_t g_ExtendedSkillTextHeaderBuf[8 + 2048 * kSkillTextEntrySize];
-uint64_t g_ExtendedSkillTextPtrs[2048];
+alignas(16) uint8_t g_ExtendedC4Buf[8 + kExtendedParamCapacity * kC4RowStride];
+alignas(16) uint8_t g_ExtendedSkillTextHeaderBuf[8 + kExtendedParamCapacity * kSkillTextEntrySize];
+uint64_t g_ExtendedSkillTextPtrs[kExtendedParamCapacity];
 alignas(16) uint8_t g_ShihogiriLBXRow[kTransRowSize];
 alignas(16) uint8_t g_GodaiRouterRow[kTransRowSize];
 alignas(16) ThrustRows g_Tsubame2Rows, g_Tsubame1Rows;
@@ -356,6 +359,30 @@ static const uint8_t* FindGetLoadCtxFn(const uint8_t* textBase, size_t textSize)
     return matches[0];
 }
 
+static size_t SafeAobMatchCount(const uint8_t* textBase, size_t textSize, const char* pattern) {
+    size_t count = 0;
+    __try {
+        FindUniqueAob(textBase, textSize, pattern, &count);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return SIZE_MAX;
+    }
+    return count;
+}
+
+static void LogHookFailure(std::ostream& log, const char* name, const void* target, const char* expected) {
+    if (!target) return;
+    char bytes[49]{};
+    __try {
+        for (size_t i = 0; i < 16; ++i)
+            std::snprintf(bytes + i * 3, 4, "%02X ", static_cast<const uint8_t*>(target)[i]);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        bytes[0] = 0;
+    }
+    log << "[Prologue] name=" << name << " actual=[" << (bytes[0] ? bytes : "unreadable")
+        << "] expected=[";
+    log.write(expected, 47) << "]" << std::endl;
+}
+
 static bool SafeScanForTargets(const uint8_t* textBase, size_t textSize, SkillTargets* targets) {
     __try {
         const auto* param = FindUniqueAob(textBase, textSize, kAobParamMgr);
@@ -459,12 +486,14 @@ std::atomic<uint32_t> g_GodaiAnimId{0};
 std::atomic<uint32_t> g_GodaiG1aHash{0};
 std::atomic<bool> g_GodaiAssetsReady{false};
 std::atomic<const uint8_t*> g_GodaiPatchedDualSwMs{nullptr};
-std::atomic<bool> g_KuniAcquireRequested{false};
-std::atomic<bool> g_KuniAcquiredByUs{false};
-std::atomic<uint32_t> g_KuniAcquireAttempts{0};
-std::atomic<uint64_t> g_KuniAcquireLastTick{0};
-std::atomic<void*> g_KuniAcquiredBundlePtr{nullptr};
-std::atomic<uint32_t> g_KuniAcquireLogState{0}; // 0=idle, 1=already resident, 2=acquired, 3=failed
+struct BundleAcquireState {
+    std::atomic<bool> acquiredByUs{false};
+    std::atomic<uint32_t> attempts{0};
+    std::atomic<uint64_t> lastTick{0};
+    std::atomic<void*> bundlePtr{nullptr};
+    std::atomic<uint32_t> logState{0}; // 0=idle, 1=resident, 2=requested, 3=failed
+};
+BundleAcquireState g_KuniAcq, g_DualSwAcq;
 std::atomic<const void*> g_KuniG1ABank{nullptr};
 std::atomic<void*> g_KuniTmgHolder{nullptr};
 std::atomic<uint8_t*> g_KuniMoveset{nullptr};
@@ -799,54 +828,49 @@ static void SafeHandleDragonFlashTransition(void* comp, const void* newF0, const
     }
 }
 
-static void SafeTryAcquireKunimatsuBundleOnGameThread() {
-    if (g_shuttingDown.load(std::memory_order_acquire) ||
-        !g_cfg.purpleThunderEnabled ||
-        g_KuniAcquireRequested.load(std::memory_order_acquire) ||
-        !g_GlobalResMgrPtrAddr) {
+static void SafeTryAcquireBundleOnGameThread(BundleAcquireState& state, uint64_t resKey,
+                                             const std::atomic<bool>& assetsReady) {
+    if (assetsReady.load(std::memory_order_acquire)) return;
+    if (g_shuttingDown.load(std::memory_order_acquire) || !g_GlobalResMgrPtrAddr || !g_ActorMgrPtrAddr)
         return;
-    }
     const auto acquireFn = g_fnAcquireBundle.load(std::memory_order_acquire);
     const auto getLoadCtxFn = g_fnGetLoadCtx.load(std::memory_order_acquire);
     if (!acquireFn || !getLoadCtxFn) return;
     __try {
+        const auto* actorMgr = *reinterpret_cast<uint8_t* const*>(g_ActorMgrPtrAddr);
+        if (!actorMgr || !detail::ReadField<const void*>(actorMgr + 0x1360)) return;
         void* grm = *reinterpret_cast<void* const*>(g_GlobalResMgrPtrAddr);
         if (!grm) return;
-        if (FindGlobalResBundle(grm, kResKeyKunimatsu) != nullptr) {
-            // Already resident in GlobalResMgr (e.g. Kunimatsu boss encounter).
-            g_KuniAcquireRequested.store(true, std::memory_order_release);
-            g_KuniAcquireLogState.store(1u, std::memory_order_release);
+        if (FindGlobalResBundle(grm, resKey)) {
+            if (!state.acquiredByUs.load(std::memory_order_acquire))
+                state.logState.store(1u, std::memory_order_release);
             return;
         }
-        const uint32_t prevAttempts = g_KuniAcquireAttempts.load(std::memory_order_acquire);
-        const uint64_t nowTick = ::GetTickCount64();
-        if (prevAttempts > 0u) {
-            const uint64_t lastTick = g_KuniAcquireLastTick.load(std::memory_order_acquire);
-            if (nowTick >= lastTick && (nowTick - lastTick) < 2000ull) return;
-        }
+        state.acquiredByUs.store(false, std::memory_order_release);
+        state.bundlePtr.store(nullptr, std::memory_order_release);
+        uint64_t last = state.lastTick.load(std::memory_order_acquire);
+        const uint32_t attempts = state.attempts.load(std::memory_order_acquire);
+        const uint64_t now = ::GetTickCount64();
+        if (last && now - last < (attempts <= 5u ? 2000ull : 10000ull)) return;
         void* loadCtx = getLoadCtxFn();
-        if (!loadCtx) return;
-        g_KuniAcquireLastTick.store(nowTick, std::memory_order_release);
-        void* res = acquireFn(grm, kResKeyKunimatsu, loadCtx);
-        if (res != nullptr) {
-            g_KuniAcquiredBundlePtr.store(res, std::memory_order_release);
-            g_KuniAcquiredByUs.store(true, std::memory_order_release);
-            g_KuniAcquireRequested.store(true, std::memory_order_release);
-            g_KuniAcquireLogState.store(2u, std::memory_order_release);
-        } else {
-            const uint32_t attempts = g_KuniAcquireAttempts.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-            if (attempts >= 5u) {
-                g_KuniAcquireRequested.store(true, std::memory_order_release);
-                g_KuniAcquireLogState.store(3u, std::memory_order_release);
-            }
-        }
+        if (!loadCtx || !state.lastTick.compare_exchange_strong(last, now)) return;
+        state.attempts.fetch_add(1u, std::memory_order_acq_rel);
+        void* res = acquireFn(grm, resKey, loadCtx);
+        if (res) state.attempts.store(0u, std::memory_order_release);
+        state.bundlePtr.store(res, std::memory_order_release);
+        state.acquiredByUs.store(res != nullptr, std::memory_order_release);
+        state.logState.store(res ? 2u : 3u, std::memory_order_release);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        state.logState.store(3u, std::memory_order_release);
     }
 }
 
 static void __fastcall hk_OnActionChange(void* comp, void* newF0, void* oldF0, void* extra) {
     Original<OnActionChangeFn>(g_onActionChange)(comp, newF0, oldF0, extra);
-    SafeTryAcquireKunimatsuBundleOnGameThread();
+    if (g_cfg.purpleThunderEnabled)
+        SafeTryAcquireBundleOnGameThread(g_KuniAcq, kResKeyKunimatsu, g_KuniAssetsReady);
+    if (g_cfg.godaiRintenEnabled)
+        SafeTryAcquireBundleOnGameThread(g_DualSwAcq, kResKeyDualSwords, g_GodaiAssetsReady);
     SafeHandleDragonFlashTransition(comp, newF0, oldF0);
 }
 
@@ -1071,6 +1095,7 @@ static bool SafeInstallGetLocalizedTextHook(void* fnGetLocalizedText) {
 
 static void ClearGodaiAssetsState() {
     g_GodaiAssetsReady.store(false, std::memory_order_release);
+    g_GodaiPatchedDualSwMs.store(nullptr, std::memory_order_release);
     g_GodaiAnimId.store(0u, std::memory_order_release);
     g_GodaiG1aHash.store(0u, std::memory_order_release);
     g_DualSwG1ABank.store(nullptr, std::memory_order_release);
@@ -1083,39 +1108,32 @@ static bool SafeRefreshDualSwGodaiAssets(bool* outChanged) {
     if (!g_GlobalResMgrPtrAddr) return false;
     __try {
         const void* grm = *reinterpret_cast<const void* const*>(g_GlobalResMgrPtrAddr);
-        if (!grm) {
-            ClearGodaiAssetsState();
-            return false;
-        }
-        const uint8_t* katVal = FindGlobalResBundle(grm, kResKeyKatana);
+        const bool owned = g_DualSwAcq.acquiredByUs.load(std::memory_order_acquire);
         const uint8_t* dsVal = FindGlobalResBundle(grm, kResKeyDualSwords);
-        if (!katVal || !dsVal) {
+        if (!dsVal && owned) g_DualSwAcq.acquiredByUs.store(false, std::memory_order_release);
+        if (!dsVal || !g_KatanaG1ABank.load(std::memory_order_acquire) ||
+            !g_KatanaTmgHolder.load(std::memory_order_acquire)) {
             ClearGodaiAssetsState();
             return false;
         }
 
-        const auto* katObj10 = detail::ReadField<const uint8_t*>(katVal + 0x10);
         const auto* dsObj10 = detail::ReadField<const uint8_t*>(dsVal + 0x10);
         const auto* dsObj18 = detail::ReadField<const uint8_t*>(dsVal + 0x18);
-        if (!katObj10 || !dsObj10 || !dsObj18) {
+        if (!dsObj10 || !dsObj18) {
             ClearGodaiAssetsState();
             return false;
         }
 
-        void* katTmg = detail::ReadField<void*>(katObj10 + 0x468);
         void* dsTmg = detail::ReadField<void*>(dsObj10 + 0x468);
         auto* dsMs = detail::ReadField<uint8_t*>(dsObj18 + 0x468);
-        const void* katG1A = detail::ReadField<const void*>(katVal + 0x2F8);
         const void* dsG1A = detail::ReadField<const void*>(dsVal + 0x2F8);
-        if (!katTmg || !dsTmg || !dsMs || !katG1A || !dsG1A) {
+        if (!dsTmg || !dsMs || !dsG1A) {
             ClearGodaiAssetsState();
             return false;
         }
 
         if (g_GodaiAssetsReady.load(std::memory_order_acquire) &&
-            g_KatanaG1ABank.load(std::memory_order_acquire) == katG1A &&
             g_DualSwG1ABank.load(std::memory_order_acquire) == dsG1A &&
-            g_KatanaTmgHolder.load(std::memory_order_acquire) == katTmg &&
             g_DualSwTmgHolder.load(std::memory_order_acquire) == dsTmg &&
             g_DualSwMoveset.load(std::memory_order_acquire) == dsMs) {
             return true;
@@ -1154,9 +1172,7 @@ static bool SafeRefreshDualSwGodaiAssets(bool* outChanged) {
             return false;
         }
 
-        g_KatanaG1ABank.store(katG1A, std::memory_order_release);
         g_DualSwG1ABank.store(dsG1A, std::memory_order_release);
-        g_KatanaTmgHolder.store(katTmg, std::memory_order_release);
         g_DualSwTmgHolder.store(dsTmg, std::memory_order_release);
         g_DualSwMoveset.store(dsMs, std::memory_order_release);
         g_GodaiAnimId.store(animId, std::memory_order_release);
@@ -1165,12 +1181,14 @@ static bool SafeRefreshDualSwGodaiAssets(bool* outChanged) {
         if (outChanged) *outChanged = true;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ClearGodaiAssetsState();
         return false;
     }
 }
 
 static void ClearKunimatsuAssetsState() {
     g_KuniAssetsReady.store(false, std::memory_order_release);
+    g_KuniPatchedMs.store(nullptr, std::memory_order_release);
     g_KuniG1aHash.store(0u, std::memory_order_release);
     g_KuniG1ABank.store(nullptr, std::memory_order_release);
     g_KuniTmgHolder.store(nullptr, std::memory_order_release);
@@ -1182,32 +1200,12 @@ static bool SafeRefreshKunimatsuAssets(bool* outChanged) {
     if (!g_GlobalResMgrPtrAddr) return false;
     __try {
         const void* grm = *reinterpret_cast<const void* const*>(g_GlobalResMgrPtrAddr);
-        if (!grm) {
-            ClearKunimatsuAssetsState();
-            return false;
-        }
-        const uint8_t* katVal = FindGlobalResBundle(grm, kResKeyKatana);
-        if (!katVal) {
-            ClearKunimatsuAssetsState();
-            return false;
-        }
-        const auto* katObj10 = detail::ReadField<const uint8_t*>(katVal + 0x10);
-        if (!katObj10) {
-            ClearKunimatsuAssetsState();
-            return false;
-        }
-        void* katTmg = detail::ReadField<void*>(katObj10 + 0x468);
-        const void* katG1A = detail::ReadField<const void*>(katVal + 0x2F8);
-        if (!katTmg || !katG1A) {
-            ClearKunimatsuAssetsState();
-            return false;
-        }
-        // Keep Katana bank/TMG pointers current even when Godai Rinten is disabled.
-        g_KatanaG1ABank.store(katG1A, std::memory_order_release);
-        g_KatanaTmgHolder.store(katTmg, std::memory_order_release);
-
+        const bool owned = g_KuniAcq.acquiredByUs.load(std::memory_order_acquire);
         const uint8_t* kuniBundle = FindGlobalResBundle(grm, kResKeyKunimatsu);
-        if (!kuniBundle || kuniBundle[0x2C8] == 0) {
+        if (!kuniBundle && owned) g_KuniAcq.acquiredByUs.store(false, std::memory_order_release);
+        if (!kuniBundle || kuniBundle[0x2C8] == 0 ||
+            !g_KatanaG1ABank.load(std::memory_order_acquire) ||
+            !g_KatanaTmgHolder.load(std::memory_order_acquire)) {
             ClearKunimatsuAssetsState();
             return false;
         }
@@ -1274,34 +1272,66 @@ static bool SafeRefreshKunimatsuAssets(bool* outChanged) {
         if (outChanged) *outChanged = true;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ClearKunimatsuAssetsState();
         return false;
     }
 }
 
-static bool SafeRestoreOriginalParamTables() {
-    g_shuttingDown.store(true, std::memory_order_release);
-    g_KuniAssetsReady.store(false, std::memory_order_release);
-    if (g_paramTablesRestored.exchange(true, std::memory_order_acq_rel)) return false;
+static void SafeRestoreParamTables() {
     __try {
+        RestoreParamTableBackup(g_paramTableBackup);
+        RestoreC4RowBackup(g_c4BackupShihogiri);
         MemoryBarrier();
-        if (g_KuniAcquiredByUs.exchange(false, std::memory_order_acq_rel) &&
-            g_GlobalResMgrPtrAddr) {
-            const auto releaseFn = g_fnReleaseBundle.load(std::memory_order_acquire);
-            void* grm = *reinterpret_cast<void* const*>(g_GlobalResMgrPtrAddr);
-            if (releaseFn && grm) {
-                const uint8_t* kuniBundle = FindGlobalResBundle(grm, kResKeyKunimatsu);
-                if (kuniBundle && kuniBundle[0x2C8] != 0) {
-                    releaseFn(grm, kResKeyKunimatsu);
-                }
-            }
-        }
-        const bool pOk = RestoreParamTableBackup(g_paramTableBackup);
-        const bool cOk = RestoreC4RowBackup(g_c4BackupShihogiri);
-        MemoryBarrier();
-        return pOk || cOk;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
     }
+}
+
+static void SafeReleaseBundle(BundleAcquireState& state, uint64_t resKey);
+
+static void SafeRestoreParamTablesTemporarily(HWND hwnd) {
+    HHOOK hook = nullptr;
+    ::AcquireSRWLockExclusive(&g_paramLock);
+    const bool restore = hwnd == g_gameHwnd.load();
+    if (restore) {
+        g_paramTablesPaused = true;
+        g_retiringHwnd.store(hwnd);
+        g_gameHwnd.store(nullptr);
+        hook = g_wndHook.exchange(nullptr);
+        SafeRestoreParamTables();
+    }
+    ::ReleaseSRWLockExclusive(&g_paramLock);
+    if (!restore) return;
+    if (hook) ::UnhookWindowsHookEx(hook);
+    SafeReleaseBundle(g_KuniAcq, kResKeyKunimatsu);
+    SafeReleaseBundle(g_DualSwAcq, kResKeyDualSwords);
+}
+
+static void SafeReleaseBundle(BundleAcquireState& state, uint64_t resKey) {
+    const auto releaseFn = g_fnReleaseBundle.load(std::memory_order_acquire);
+    if (!releaseFn || !g_GlobalResMgrPtrAddr || !state.acquiredByUs.exchange(false)) return;
+    __try {
+        void* grm = *reinterpret_cast<void* const*>(g_GlobalResMgrPtrAddr);
+        const auto* bundle = FindGlobalResBundle(grm, resKey);
+        if (bundle && (resKey != kResKeyKunimatsu || bundle[0x2C8] != 0))
+            releaseFn(grm, resKey);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+static void SafeRestoreOriginalParamTables(bool processTerminating) {
+    // A terminated worker may have owned the lock at process exit.
+    if (processTerminating) {
+        SafeRestoreParamTables();
+        return;
+    }
+    g_KuniAssetsReady.store(false, std::memory_order_release);
+    g_GodaiAssetsReady.store(false, std::memory_order_release);
+    ::AcquireSRWLockExclusive(&g_paramLock);
+    SafeRestoreParamTables();
+    ::ReleaseSRWLockExclusive(&g_paramLock);
+    if (HHOOK hook = g_wndHook.exchange(nullptr)) ::UnhookWindowsHookEx(hook);
+    SafeReleaseBundle(g_KuniAcq, kResKeyKunimatsu);
+    SafeReleaseBundle(g_DualSwAcq, kResKeyDualSwords);
 }
 
 struct FindGameWndState {
@@ -1314,8 +1344,10 @@ static BOOL CALLBACK EnumMainGameWindowProc(HWND hwnd, LPARAM lParam) {
     auto* st = reinterpret_cast<FindGameWndState*>(lParam);
     DWORD wpid = 0;
     ::GetWindowThreadProcessId(hwnd, &wpid);
-    if (wpid != st->pid) return TRUE;
+    if (wpid != st->pid || hwnd == g_retiringHwnd.load()) return TRUE;
     if (!::IsWindowVisible(hwnd) || ::GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
+    if ((::GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) ||
+        ::GetWindowTextLengthW(hwnd) == 0) return TRUE;
     RECT rc{};
     if (!::GetClientRect(hwnd, &rc)) return TRUE;
     const long long w = static_cast<long long>(rc.right) - static_cast<long long>(rc.left);
@@ -1341,22 +1373,32 @@ static LRESULT CALLBACK GameWindowCallWndProc(int nCode, WPARAM wParam, LPARAM l
         const HWND target = g_gameHwnd.load(std::memory_order_acquire);
         if (target && cwp->hwnd == target &&
             (cwp->message == WM_DESTROY || cwp->message == WM_NCDESTROY)) {
-            SafeRestoreOriginalParamTables();
+            SafeRestoreParamTablesTemporarily(target);
         }
     }
     return ::CallNextHookEx(nullptr, nCode, wParam, lParam);
 }
 
-static bool SafeTryPatchC4() {
+struct C4Diag {
+    const char* reason = nullptr;
+    uint32_t count = 0, stCount = 0;
+    size_t ptrCount = 0;
+
+    bool Fail(const char* why) { reason = why; return false; }
+};
+
+static bool SafeTryPatchC4(C4Diag& diag) {
     __try {
         const auto* paramMgr = *reinterpret_cast<uint8_t* const*>(g_ParamMgrPtrAddr);
-        if (!paramMgr) return false;
+        if (!paramMgr) return diag.Fail("ParamMgrNull");
         auto* c4Mgr = detail::ReadField<uint8_t*>(paramMgr + 0x130);
-        if (!c4Mgr) return false;
+        if (!c4Mgr) return diag.Fail("C4MgrNull");
         auto* c4Header = detail::ReadField<uint8_t*>(c4Mgr);
-        if (!c4Header) return false;
+        if (!c4Header) return diag.Fail("C4MgrNull");
         const uint32_t count = detail::ReadField<uint32_t>(c4Header + 4);
-        if (count < 200 || count > 5000) return false;
+        diag.count = count;
+        if (count < 200 || count > (c4Header == g_ExtendedC4Buf ? kExtendedParamCapacity : 5000u))
+            return diag.Fail("C4CountOutOfRange");
 
         const bool needCustomRows = g_cfg.dragonFlashEnabled || g_cfg.godaiRintenEnabled ||
                                     g_cfg.ashinaIchimonjiEnabled || g_cfg.purpleThunderEnabled ||
@@ -1364,19 +1406,32 @@ static bool SafeTryPatchC4() {
         if (needCustomRows) {
             auto* c4Hash = detail::ReadField<uint8_t*>(c4Mgr + 0x20);
             auto* stMgr = detail::ReadField<uint8_t*>(paramMgr + 0x598);
-            if (!c4Hash || !stMgr) return false;
+            if (!c4Hash) return diag.Fail("C4MgrNull");
+            if (!stMgr) return diag.Fail("StMgrNull");
             auto* stHeader = detail::ReadField<uint8_t*>(stMgr + 0x00);
             auto* stHash = detail::ReadField<uint8_t*>(stMgr + 0x20);
             const uint64_t vecBegin = detail::ReadField<uint64_t>(stMgr + 0x28);
             const uint64_t vecEnd = detail::ReadField<uint64_t>(stMgr + 0x30);
             const uint64_t vecCap = detail::ReadField<uint64_t>(stMgr + 0x38);
-            if (!stHeader || !stHash || !vecBegin || vecEnd <= vecBegin) return false;
+            if (!stHeader) return diag.Fail("StMgrNull");
             const uint32_t stCount = detail::ReadField<uint32_t>(stHeader + 4);
-            if (stCount < 200 || stCount > 5000) return false;
+            diag.stCount = stCount;
+            if (!stHash || !vecBegin || vecEnd <= vecBegin) return diag.Fail("StMgrNull");
+            diag.ptrCount = static_cast<size_t>((vecEnd - vecBegin) / 8u);
+            if (stCount < 200 || stCount > (stHeader == g_ExtendedSkillTextHeaderBuf ? kExtendedParamCapacity : 5000u))
+                return diag.Fail("StCountOutOfRange");
+
+            const size_t origC4Bytes = 8u + static_cast<size_t>(count) * kC4RowStride;
+            const size_t origStBytes = 8u + static_cast<size_t>(stCount) * kSkillTextEntrySize;
+            const size_t origPtrCount = diag.ptrCount;
+            if (c4Header != g_ExtendedC4Buf && origC4Bytes + 8u * kC4RowStride > sizeof(g_ExtendedC4Buf))
+                return diag.Fail("C4BufTooSmall");
+            if (stHeader != g_ExtendedSkillTextHeaderBuf &&
+                (origStBytes + 8u * kSkillTextEntrySize > sizeof(g_ExtendedSkillTextHeaderBuf) ||
+                 origPtrCount + 8u > kExtendedParamCapacity))
+                return diag.Fail("C4BufTooSmall");
 
             if (c4Header != g_ExtendedC4Buf) {
-                const size_t origC4Bytes = 8u + static_cast<size_t>(count) * kC4RowStride;
-                if (origC4Bytes + 8u * kC4RowStride > sizeof(g_ExtendedC4Buf)) return false;
                 std::memcpy(g_ExtendedC4Buf, c4Header, origC4Bytes);
 
                 const size_t hashMark = g_paramTableBackup.hashBackupCount;
@@ -1440,7 +1495,7 @@ static bool SafeTryPatchC4() {
                     RestoreHashTableSlots(g_paramTableBackup.hashBackups + hashMark,
                                           g_paramTableBackup.hashBackupCount - hashMark);
                     g_paramTableBackup.hashBackupCount = hashMark;
-                    return false;
+                    return diag.Fail("C4AppendFailed");
                 }
 
                 g_paramTableBackup.c4Mgr = c4Mgr;
@@ -1455,12 +1510,6 @@ static bool SafeTryPatchC4() {
             }
 
             if (stHeader != g_ExtendedSkillTextHeaderBuf) {
-                const size_t origStBytes = 8u + static_cast<size_t>(stCount) * kSkillTextEntrySize;
-                const size_t origPtrCount = static_cast<size_t>((vecEnd - vecBegin) / 8u);
-                if (origStBytes + 8u * kSkillTextEntrySize > sizeof(g_ExtendedSkillTextHeaderBuf) ||
-                    origPtrCount + 8u > 2048u) {
-                    return false;
-                }
                 std::memcpy(g_ExtendedSkillTextHeaderBuf, stHeader, origStBytes);
                 const uint64_t origBegin = reinterpret_cast<uint64_t>(stHeader + 8u);
                 const uint64_t origEnd = reinterpret_cast<uint64_t>(stHeader + origStBytes);
@@ -1480,7 +1529,7 @@ static bool SafeTryPatchC4() {
                     HashTableSlotBackup hb{};
                     stOk = AppendCustomSkillTextEntry(
                                g_ExtendedSkillTextHeaderBuf, sizeof(g_ExtendedSkillTextHeaderBuf),
-                               g_ExtendedSkillTextPtrs, &curPtrCount, 2048u,
+                               g_ExtendedSkillTextPtrs, &curPtrCount, kExtendedParamCapacity,
                                kSkillKeyDragonFlash, kSkillKeyZanteiBase, kSkillKeyShihogiri,
                                false, kCustomTextIdDragonFlashName, kCustomTextIdDragonFlashDesc,
                                &dfStIdx) &&
@@ -1492,7 +1541,7 @@ static bool SafeTryPatchC4() {
                     HashTableSlotBackup hb{};
                     stOk = AppendCustomSkillTextEntry(
                                g_ExtendedSkillTextHeaderBuf, sizeof(g_ExtendedSkillTextHeaderBuf),
-                               g_ExtendedSkillTextPtrs, &curPtrCount, 2048u,
+                               g_ExtendedSkillTextPtrs, &curPtrCount, kExtendedParamCapacity,
                                kSkillKeyGodaiRinten, kSkillKeyGodaiDualSw, kSkillKeyShihogiri,
                                true, kCustomTextIdGodaiName, kCustomTextIdGodaiDesc,
                                &gdStIdx) &&
@@ -1504,7 +1553,7 @@ static bool SafeTryPatchC4() {
                     HashTableSlotBackup hb{};
                     stOk = AppendCustomSkillTextEntry(
                                g_ExtendedSkillTextHeaderBuf, sizeof(g_ExtendedSkillTextHeaderBuf),
-                               g_ExtendedSkillTextPtrs, &curPtrCount, 2048u,
+                               g_ExtendedSkillTextPtrs, &curPtrCount, kExtendedParamCapacity,
                                kSkillKeyAshinaIchimonji, kSkillKeyShadowMoon, kSkillKeyShihogiri,
                                false, kCustomTextIdAshinaName, kCustomTextIdAshinaDesc,
                                &asStIdx) &&
@@ -1516,7 +1565,7 @@ static bool SafeTryPatchC4() {
                     HashTableSlotBackup hb{};
                     stOk = AppendCustomSkillTextEntry(
                                g_ExtendedSkillTextHeaderBuf, sizeof(g_ExtendedSkillTextHeaderBuf),
-                               g_ExtendedSkillTextPtrs, &curPtrCount, 2048u,
+                               g_ExtendedSkillTextPtrs, &curPtrCount, kExtendedParamCapacity,
                                kSkillKeyPurpleThunder, kSkillKeySoumaki, kSkillKeyShihogiri,
                                false, kCustomTextIdPurpleThunderName, kCustomTextIdPurpleThunderDesc,
                                &ptStIdx) &&
@@ -1528,7 +1577,7 @@ static bool SafeTryPatchC4() {
                     HashTableSlotBackup hb{};
                     stOk = AppendCustomSkillTextEntry(
                                g_ExtendedSkillTextHeaderBuf, sizeof(g_ExtendedSkillTextHeaderBuf),
-                               g_ExtendedSkillTextPtrs, &curPtrCount, 2048u,
+                               g_ExtendedSkillTextPtrs, &curPtrCount, kExtendedParamCapacity,
                                kSkillKeySawagiriDash, kSkillKeySawagiri, kSkillKeyShihogiri,
                                false, kCustomTextIdSawagiriName, kCustomTextIdSawagiriDesc,
                                &swStIdx) &&
@@ -1539,7 +1588,7 @@ static bool SafeTryPatchC4() {
                     RestoreHashTableSlots(g_paramTableBackup.hashBackups + hashMark,
                                           g_paramTableBackup.hashBackupCount - hashMark);
                     g_paramTableBackup.hashBackupCount = hashMark;
-                    return false;
+                    return diag.Fail("StAppendFailed");
                 }
 
                 g_paramTableBackup.stMgr = stMgr;
@@ -1559,46 +1608,102 @@ static bool SafeTryPatchC4() {
                 *reinterpret_cast<volatile uint64_t*>(stMgr + 0x30) =
                     reinterpret_cast<uint64_t>(g_ExtendedSkillTextPtrs + curPtrCount);
                 *reinterpret_cast<volatile uint64_t*>(stMgr + 0x38) =
-                    reinterpret_cast<uint64_t>(g_ExtendedSkillTextPtrs + 2048);
+                    reinterpret_cast<uint64_t>(g_ExtendedSkillTextPtrs + kExtendedParamCapacity);
             }
         }
 
-        return !g_cfg.shihogiriEnabled || PatchC4ShihogiriRow(c4Header, g_cfg, g_c4BackupShihogiri);
+        if (g_cfg.shihogiriEnabled && !PatchC4ShihogiriRow(c4Header, g_cfg, g_c4BackupShihogiri))
+            return diag.Fail("ShihogiriRowMissing");
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        SafeRestoreParamTables();
+        return diag.Fail("Exception");
     }
 }
 
-static bool SafeGetKatanaTable(uint8_t** table, uint16_t* count) {
-    __try {
-        const auto* actorMgr = *reinterpret_cast<uint8_t* const*>(g_ActorMgrPtrAddr);
-        if (!actorMgr) return false;
-        const auto* lp = detail::ReadField<uint8_t*>(actorMgr + 0x1360);
-        if (!lp) return false;
-        const auto* charComp = detail::ReadField<uint8_t*>(lp + 0x3B0);
-        if (!charComp) return false;
-        const auto* subComp = detail::ReadField<uint8_t*>(charComp + 0x08);
-        if (!subComp) return false;
-        const auto* moveset = detail::ReadField<uint8_t*>(subComp + 0x1F0);
-        if (!moveset) return false;
+struct KatanaTableDiag {
+    const uint8_t* katVal = nullptr;
+    uint8_t* f0Start = nullptr;
+    uint32_t firstId = 0;
+    uint16_t primaryCount = 0;
+    uint16_t f0Count = 0;
+    uint16_t slotOffset = 0; // Zero denotes GlobalResMgr.
+    bool hasPlayer = false;
+};
 
+// Isolate each candidate: a non-moveset pointer must not abort the slot scan.
+static bool SafeTryKatanaSlot(const uint8_t* slot, uint16_t offset, KatanaTableDiag& diag) {
+    __try {
+        const auto* moveset = detail::ReadField<const uint8_t*>(slot);
+        if (!moveset) return false;
         const uint64_t f0Start = detail::ReadField<uint64_t>(moveset + 0x88);
         const uint64_t f0End = detail::ReadField<uint64_t>(moveset + 0x90);
         const uint16_t f0Count = detail::ReadField<uint16_t>(moveset + 0x98);
-        if (!f0Start || f0Count < 100 || f0Count > 2048 || f0End < f0Start ||
-            f0End - f0Start < static_cast<uint64_t>(f0Count) * kF0RowStride ||
-            *reinterpret_cast<const uint32_t*>(f0Start) != kActionKatanaMin) return false;
-
-        *table = reinterpret_cast<uint8_t*>(f0Start);
-        *count = f0Count;
+        if (offset == 0x1F0) diag.primaryCount = f0Count;
+        if (!f0Start || f0End < f0Start || f0End - f0Start < sizeof(uint32_t)) return false;
+        const uint32_t firstId = *reinterpret_cast<const uint32_t*>(f0Start);
+        if (offset == 0x1F0) diag.firstId = firstId;
+        if (f0Count < 100 || f0Count > 2048 || firstId != kActionKatanaMin ||
+            f0End - f0Start < static_cast<uint64_t>(f0Count) * kF0RowStride) return false;
+        diag.f0Start = reinterpret_cast<uint8_t*>(f0Start);
+        diag.f0Count = f0Count;
+        diag.slotOffset = offset;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
 }
 
+static bool SafeGetKatanaTable(KatanaTableDiag& diag) {
+    const void* katG1A = nullptr;
+    void* katTmg = nullptr;
+    __try {
+        if (g_GlobalResMgrPtrAddr) {
+            const auto* grm = *reinterpret_cast<const void* const*>(g_GlobalResMgrPtrAddr);
+            diag.katVal = FindGlobalResBundle(grm, kResKeyKatana);
+            if (diag.katVal) {
+                const auto* katObj10 = detail::ReadField<const uint8_t*>(diag.katVal + 0x10);
+                katG1A = detail::ReadField<const void*>(diag.katVal + 0x2F8);
+                if (katObj10) katTmg = detail::ReadField<void*>(katObj10 + 0x468);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        katG1A = nullptr;
+        katTmg = nullptr;
+    }
+    g_KatanaG1ABank.store(katG1A, std::memory_order_release);
+    g_KatanaTmgHolder.store(katTmg, std::memory_order_release);
+
+    __try {
+        if (diag.katVal) {
+            const auto* katObj18 = detail::ReadField<const uint8_t*>(diag.katVal + 0x18);
+            if (katObj18 && SafeTryKatanaSlot(katObj18 + 0x468, 0, diag)) return true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // The bundle may be unloading. Try the player's slots independently.
+    }
+    __try {
+        const auto* actorMgr = *reinterpret_cast<uint8_t* const*>(g_ActorMgrPtrAddr);
+        if (!actorMgr) return false;
+        const auto* lp = detail::ReadField<uint8_t*>(actorMgr + 0x1360);
+        if (!lp) return false;
+        diag.hasPlayer = true;
+        const auto* charComp = detail::ReadField<uint8_t*>(lp + 0x3B0);
+        if (!charComp) return false;
+        const auto* subComp = detail::ReadField<uint8_t*>(charComp + 0x08);
+        if (!subComp) return false;
+        if (SafeTryKatanaSlot(subComp + 0x1F0, 0x1F0, diag)) return true;
+        for (uint16_t offset = 0x178; offset <= 0x278; offset += 8) {
+            if (offset != 0x1F0 && SafeTryKatanaSlot(subComp + offset, offset, diag)) return true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return false;
+}
+
 static bool SafeBuildLBXList(const uint64_t* rows, uint16_t count, uint16_t* newCnt) {
-    if (!rows || count < 4 || count > 64) return false;
+    if (!rows || count < 4 || count > 120) return false;
     __try {
         const uint8_t* templateRow = nullptr;
         const uint8_t* fallbackRow = nullptr;
@@ -1703,6 +1808,8 @@ static bool SafePatchFastSheathe(uint8_t* f0, size_t slotIdx) {
     }
 }
 
+enum class PatchStatus : uint8_t { Failed, AlreadyPatched, Patched };
+
 enum PatchBits : unsigned {
     kPatchedLBX = 1,
     kPatchedTsubame2 = 2,
@@ -1724,20 +1831,32 @@ enum PatchBits : unsigned {
     kPatchedSawagiriRouter = 131072
 };
 
-static bool SafePatchGodaiRintenAction(uint8_t* f0Target, const uint8_t* f0KatanaTransitionSource) {
+struct PatchDiag {
+    uint32_t id = 0;
+    uint16_t origCnt = 0;
+    const char* reason = nullptr;
+
+    PatchStatus Fail(const char* why) { reason = why; return PatchStatus::Failed; }
+};
+
+static PatchStatus SafePatchGodaiRintenAction(uint8_t* f0Target, const uint8_t* f0KatanaTransitionSource,
+                                             PatchDiag& diag) {
     if (!f0Target || !f0KatanaTransitionSource || !g_GodaiAssetsReady.load(std::memory_order_acquire))
-        return false;
+        return diag.Fail("MissingActionOrSource");
     __try {
         const auto* dsMs = g_DualSwMoveset.load(std::memory_order_acquire);
-        if (!dsMs) return false;
+        if (!dsMs) return diag.Fail("MissingMoveset");
         const auto* curD20 = detail::ReadField<const uint8_t*>(f0Target + 0x20);
         const auto* curAtkPtrs = detail::ReadField<const uint64_t*>(f0Target + 0x40);
+        const uint16_t curAtkCnt = detail::ReadField<uint16_t>(f0Target + 0x4A);
         if (curD20 == g_GodaiRintenD20 && curAtkPtrs == g_GodaiRintenAtkPtrs &&
+            curAtkCnt && curAtkCnt <= kGodaiMaxAttackRows &&
+            detail::ReadField<uint64_t>(f0Target + 0x50) && detail::ReadField<uint16_t>(f0Target + 0x5A) &&
             g_GodaiPatchedDualSwMs.load(std::memory_order_acquire) == dsMs)
-            return false;
+            return PatchStatus::AlreadyPatched;
         const uint64_t dsF0Start = detail::ReadField<uint64_t>(dsMs + 0x88);
         const uint16_t dsF0Count = detail::ReadField<uint16_t>(dsMs + 0x98);
-        if (!dsF0Start || dsF0Count < 100 || dsF0Count > 2048) return false;
+        if (!dsF0Start || dsF0Count < 100 || dsF0Count > 2048) return diag.Fail("InvalidDualSwTable");
 
         const uint8_t* f0DsGodai = nullptr;
         for (uint16_t i = 0; i < dsF0Count; ++i) {
@@ -1747,23 +1866,23 @@ static bool SafePatchGodaiRintenAction(uint8_t* f0Target, const uint8_t* f0Katan
                 break;
             }
         }
-        if (!f0DsGodai) return false;
+        if (!f0DsGodai) return diag.Fail("MissingDualSwAction");
 
         const auto* srcD20 = detail::ReadField<const uint8_t*>(f0DsGodai + 0x20);
         const auto* srcAtkPtrs = detail::ReadField<const uint64_t*>(f0DsGodai + 0x40);
         const uint16_t srcAtkStart = detail::ReadField<uint16_t>(f0DsGodai + 0x48);
         const uint16_t srcAtkCnt = detail::ReadField<uint16_t>(f0DsGodai + 0x4A);
         if (!srcD20 || !srcAtkPtrs || srcAtkCnt < 1 || srcAtkCnt > kGodaiMaxAttackRows)
-            return false;
+            return diag.Fail("InvalidAttackSource");
 
         const uint64_t katTrPtr = detail::ReadField<uint64_t>(f0KatanaTransitionSource + 0x50);
         const uint32_t katTrSlice = detail::ReadField<uint32_t>(f0KatanaTransitionSource + 0x58);
-        if (!katTrPtr || (katTrSlice >> 16) == 0u) return false;
+        if (!katTrPtr || (katTrSlice >> 16) == 0u) return diag.Fail("InvalidTransitions");
 
-        if (!BuildGodaiRintenD20(srcD20, g_cfg, g_GodaiRintenD20)) return false;
+        if (!BuildGodaiRintenD20(srcD20, g_cfg, g_GodaiRintenD20)) return diag.Fail("BuildD20");
         for (uint16_t k = 0; k < srcAtkCnt; ++k) {
             const auto* srcAtk = reinterpret_cast<const uint8_t*>(srcAtkPtrs[srcAtkStart + k]);
-            if (!srcAtk) return false;
+            if (!srcAtk) return diag.Fail("MissingAttackRow");
             std::memcpy(g_GodaiRintenAtkRows[k], srcAtk, kAttackRowSize);
             RemapDualSwLeftHandAttackRow(g_GodaiRintenAtkRows[k]);
             g_GodaiRintenAtkPtrs[k] = reinterpret_cast<uint64_t>(g_GodaiRintenAtkRows[k]);
@@ -1789,36 +1908,38 @@ static bool SafePatchGodaiRintenAction(uint8_t* f0Target, const uint8_t* f0Katan
         *reinterpret_cast<volatile uint64_t*>(f0Target + 0x50) = katTrPtr;
         MemoryBarrier();
         *reinterpret_cast<volatile uint32_t*>(f0Target + 0x58) = katTrSlice;
-        if (dsB0Ptr) {
+        if (dsB0Ptr || curD20 == g_GodaiRintenD20) {
             MemoryBarrier();
             *reinterpret_cast<volatile uint32_t*>(f0Target + 0xB8) = 0u;
             MemoryBarrier();
             *reinterpret_cast<volatile uint64_t*>(f0Target + 0xB0) = dsB0Ptr;
             MemoryBarrier();
-            *reinterpret_cast<volatile uint32_t*>(f0Target + 0xB8) = dsB0Slice;
+            *reinterpret_cast<volatile uint32_t*>(f0Target + 0xB8) = dsB0Ptr ? dsB0Slice : 0u;
         }
         g_GodaiPatchedDualSwMs.store(dsMs, std::memory_order_release);
-        return true;
+        return PatchStatus::Patched;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        return diag.Fail("Exception");
     }
 }
 
-static bool SafePatchLBXRouter(uint8_t* f0Router, bool addShihogiri, bool addGodai) {
-    if (!f0Router || (!addShihogiri && !addGodai)) return false;
+static PatchStatus SafePatchLBXRouter(uint8_t* f0Router, bool addShihogiri, bool addGodai, PatchDiag& diag) {
+    if (!f0Router) return diag.Fail("MissingRouter");
     __try {
         const auto* origPtrs = detail::ReadField<const uint64_t*>(f0Router + 0x50);
         const uint16_t origStart = detail::ReadField<uint16_t>(f0Router + 0x58);
         const uint16_t origCnt = detail::ReadField<uint16_t>(f0Router + 0x5A);
+        diag.origCnt = origCnt;
         const bool isOurBuf = (origPtrs == g_LBXRouterPtrs[0] || origPtrs == g_LBXRouterPtrs[1]);
-        if (!origPtrs || origCnt < 4 || origCnt > (isOurBuf ? 120u : 64u)) return false;
+        if (!origPtrs || origCnt < 4 || origCnt > (isOurBuf ? 128u : 120u) ||
+            (isOurBuf && origStart + origCnt > 128)) return diag.Fail("InvalidSlice");
         const uint64_t* rows = &origPtrs[origStart];
 
         const uint64_t shihogiriPtr = reinterpret_cast<uint64_t>(g_ShihogiriLBXRow);
         const uint64_t godaiPtr = reinterpret_cast<uint64_t>(g_GodaiRouterRow);
         const bool needShihogiri = addShihogiri && !RouterContainsRowPtr(rows, origCnt, shihogiriPtr);
         const bool needGodai = addGodai && !RouterContainsRowPtr(rows, origCnt, godaiPtr);
-        if (!needShihogiri && !needGodai) return false;
+        if (!needShihogiri && !needGodai) return PatchStatus::AlreadyPatched;
 
         const uint8_t* templateRow = nullptr;
         const uint8_t* fallbackRow = nullptr;
@@ -1853,7 +1974,7 @@ static bool SafePatchLBXRouter(uint8_t* f0Router, bool addShihogiri, bool addGod
 
         uint64_t* dstBuf = (origPtrs == g_LBXRouterPtrs[0]) ? g_LBXRouterPtrs[1] : g_LBXRouterPtrs[0];
         const uint16_t newCnt = BuildRouterPtrsEnsuringRows(rows, origCnt, desired, desiredCnt, dstBuf, 128);
-        if (!newCnt) return false;
+        if (!newCnt) return diag.Fail("Capacity");
 
         MemoryBarrier();
         *reinterpret_cast<volatile uint32_t*>(f0Router + 0x58) = 0u;
@@ -1863,31 +1984,34 @@ static bool SafePatchLBXRouter(uint8_t* f0Router, bool addShihogiri, bool addGod
         MemoryBarrier();
         *reinterpret_cast<volatile uint32_t*>(f0Router + 0x58) =
             static_cast<uint32_t>(newCnt) << 16;
-        return true;
+        return PatchStatus::Patched;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        return diag.Fail("Exception");
     }
 }
 
-static bool SafePatchPurpleThunderKuniAction(uint8_t* f0Target, const uint8_t* f0Soumaki) {
+static PatchStatus SafePatchPurpleThunderKuniAction(uint8_t* f0Target, const uint8_t* f0Soumaki, PatchDiag& diag) {
     if (!f0Target || !f0Soumaki || !g_KuniAssetsReady.load(std::memory_order_acquire))
-        return false;
+        return diag.Fail("MissingActionOrSource");
     __try {
         const auto* kuniMs = g_KuniMoveset.load(std::memory_order_acquire);
-        if (!kuniMs) return false;
+        if (!kuniMs) return diag.Fail("MissingMoveset");
         const auto* curD20 = detail::ReadField<const uint8_t*>(f0Target + 0x20);
         const auto* curAtkPtrs = detail::ReadField<const uint64_t*>(f0Target + 0x40);
         const auto* curTrPtrs = detail::ReadField<const uint64_t*>(f0Target + 0x50);
+        const uint16_t curTrCnt = detail::ReadField<uint16_t>(f0Target + 0x5A);
         if (curD20 == g_PurpleThunderKuniD20 &&
             curAtkPtrs == g_PurpleThunderKuniAtkPtrs &&
+            detail::ReadField<uint16_t>(f0Target + 0x4A) == kPurpleThunderKuniAtkCount &&
+            curTrCnt && curTrCnt <= 128 &&
             curTrPtrs == g_PurpleThunderKuniTrPtrs &&
             g_KuniPatchedMs.load(std::memory_order_acquire) == kuniMs) {
-            return false;
+            return PatchStatus::AlreadyPatched;
         }
 
         const uint64_t kuniF0Start = detail::ReadField<uint64_t>(kuniMs + 0x88);
         const uint16_t kuniF0Count = detail::ReadField<uint16_t>(kuniMs + 0x98);
-        if (!kuniF0Start || kuniF0Count < 50 || kuniF0Count > 2048) return false;
+        if (!kuniF0Start || kuniF0Count < 50 || kuniF0Count > 2048) return diag.Fail("InvalidKuniTable");
 
         const uint8_t* f0Kuni4E81 = nullptr;
         for (uint16_t i = 0; i < kuniF0Count; ++i) {
@@ -1897,7 +2021,7 @@ static bool SafePatchPurpleThunderKuniAction(uint8_t* f0Target, const uint8_t* f
                 break;
             }
         }
-        if (!f0Kuni4E81) return false;
+        if (!f0Kuni4E81) return diag.Fail("MissingKuniAction");
 
         const auto* srcKuniD20 = detail::ReadField<const uint8_t*>(f0Kuni4E81 + 0x20);
         const auto* srcSoumakiAtkPtrs = detail::ReadField<const uint64_t*>(f0Soumaki + 0x40);
@@ -1908,17 +2032,17 @@ static bool SafePatchPurpleThunderKuniAction(uint8_t* f0Target, const uint8_t* f
         const uint16_t srcSoumakiTrCnt = detail::ReadField<uint16_t>(f0Soumaki + 0x5A);
         if (!srcKuniD20 || !srcSoumakiAtkPtrs || srcSoumakiAtkCnt < 1 ||
             !srcSoumakiTrPtrs || srcSoumakiTrCnt < 1 || srcSoumakiTrCnt > 128) {
-            return false;
+            return diag.Fail("InvalidSource");
         }
 
         const auto* srcSoumakiAtk0 =
             reinterpret_cast<const uint8_t*>(srcSoumakiAtkPtrs[srcSoumakiAtkStart]);
-        if (!srcSoumakiAtk0) return false;
+        if (!srcSoumakiAtk0) return diag.Fail("MissingAttackRow");
 
         if (!BuildPurpleThunderKuniD20(srcKuniD20, g_cfg, g_PurpleThunderKuniD20))
-            return false;
+            return diag.Fail("BuildD20");
         if (!BuildPurpleThunderKuniAtkRows(srcSoumakiAtk0, g_cfg, g_PurpleThunderKuniAtkRows))
-            return false;
+            return diag.Fail("BuildAttacks");
         for (size_t k = 0; k < kPurpleThunderKuniAtkCount; ++k) {
             g_PurpleThunderKuniAtkPtrs[k] = reinterpret_cast<uint64_t>(g_PurpleThunderKuniAtkRows[k]);
         }
@@ -1926,7 +2050,7 @@ static bool SafePatchPurpleThunderKuniAction(uint8_t* f0Target, const uint8_t* f
         const uint16_t newTrCnt = BuildPurpleThunderKuniTransitions(
             &srcSoumakiTrPtrs[srcSoumakiTrStart], srcSoumakiTrCnt,
             g_PurpleThunderKuniTrRows, g_PurpleThunderKuniTrPtrs, 128);
-        if (!newTrCnt) return false;
+        if (!newTrCnt) return diag.Fail("BuildTransitions");
 
         const uint64_t kuniB0Ptr = detail::ReadField<uint64_t>(f0Kuni4E81 + 0xB0);
         const uint32_t kuniB0Slice = detail::ReadField<uint32_t>(f0Kuni4E81 + 0xB8);
@@ -1952,30 +2076,37 @@ static bool SafePatchPurpleThunderKuniAction(uint8_t* f0Target, const uint8_t* f
         MemoryBarrier();
         *reinterpret_cast<volatile uint32_t*>(f0Target + 0x58) =
             static_cast<uint32_t>(newTrCnt) << 16;
-        if (useB0Ptr) {
+        if (useB0Ptr || curD20 == g_PurpleThunderKuniD20) {
             MemoryBarrier();
             *reinterpret_cast<volatile uint32_t*>(f0Target + 0xB8) = 0u;
             MemoryBarrier();
             *reinterpret_cast<volatile uint64_t*>(f0Target + 0xB0) = useB0Ptr;
             MemoryBarrier();
-            *reinterpret_cast<volatile uint32_t*>(f0Target + 0xB8) = useB0Slice;
+            *reinterpret_cast<volatile uint32_t*>(f0Target + 0xB8) = useB0Ptr ? useB0Slice : 0u;
         }
         g_KuniPatchedMs.store(kuniMs, std::memory_order_release);
-        return true;
+        return PatchStatus::Patched;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        return diag.Fail("Exception");
     }
 }
 
-static bool SafePatchSawagiriActions(uint8_t* f0Dash, uint8_t* f0Sheathe,
-                                     const uint8_t* f0Src16bc, const uint8_t* f0Src63e6,
-                                     const uint8_t* f0Soumaki) {
+static PatchStatus SafePatchSawagiriActions(uint8_t* f0Dash, uint8_t* f0Sheathe,
+                                            const uint8_t* f0Src16bc, const uint8_t* f0Src63e6,
+                                            const uint8_t* f0Soumaki, PatchDiag& diag) {
     if (!f0Dash || !f0Sheathe || !f0Src16bc || !f0Src63e6 || !f0Soumaki)
-        return false;
+        return diag.Fail("MissingActionOrSource");
     __try {
         if (detail::ReadField<const uint8_t*>(f0Dash + 0x20) == g_SawagiriDashD20 &&
-            detail::ReadField<const uint8_t*>(f0Sheathe + 0x20) == g_SawagiriSheatheD20) {
-            return false;
+            detail::ReadField<const uint8_t*>(f0Sheathe + 0x20) == g_SawagiriSheatheD20 &&
+            detail::ReadField<const uint64_t*>(f0Dash + 0x40) == g_SawagiriDashAtkPtrs &&
+            detail::ReadField<const uint64_t*>(f0Dash + 0x50) == g_SawagiriDashTrPtrs &&
+            detail::ReadField<const uint64_t*>(f0Sheathe + 0x40) == g_SawagiriSheatheAtkPtrs &&
+            detail::ReadField<uint16_t>(f0Dash + 0x4A) == 3 &&
+            detail::ReadField<uint16_t>(f0Sheathe + 0x4A) == 2 &&
+            detail::ReadField<uint16_t>(f0Sheathe + 0x5A) &&
+            detail::ReadField<uint16_t>(f0Dash + 0x5A)) {
+            return PatchStatus::AlreadyPatched;
         }
 
         const auto* src16bcD20 = detail::ReadField<const uint8_t*>(f0Src16bc + 0x20);
@@ -1995,27 +2126,27 @@ static bool SafePatchSawagiriActions(uint8_t* f0Dash, uint8_t* f0Sheathe,
         if (!src16bcD20 || !src16bcTrPtrs || src16bcTrCnt < 1 || src16bcTrCnt > 124 ||
             !src63e6AtkPtrs || src63e6AtkCnt < 2 ||
             !srcSoumakiAtkPtrs || srcSoumakiAtkCnt < 1) {
-            return false;
+            return diag.Fail("InvalidSource");
         }
 
         const auto* srcProbeAtk0 = reinterpret_cast<const uint8_t*>(src63e6AtkPtrs[src63e6AtkStart + 0]);
         const auto* srcProbeAtk1 = reinterpret_cast<const uint8_t*>(src63e6AtkPtrs[src63e6AtkStart + 1]);
         const auto* srcSoumakiAtk0 = reinterpret_cast<const uint8_t*>(srcSoumakiAtkPtrs[srcSoumakiAtkStart + 0]);
         if (!srcProbeAtk0 || !srcProbeAtk1 || !srcSoumakiAtk0)
-            return false;
+            return diag.Fail("MissingAttackRow");
 
         if (!BuildSawagiriDashD20(src16bcD20, g_cfg, g_SawagiriDashD20) ||
             !BuildSawagiriDashAtkRows(srcProbeAtk0, srcProbeAtk1, srcSoumakiAtk0, g_cfg, g_SawagiriDashAtkRows) ||
             !BuildSawagiriSheatheD20(src16bcD20, g_SawagiriSheatheD20) ||
             !BuildSawagiriSheatheAtkRows(srcSoumakiAtk0, g_cfg, g_SawagiriSheatheAtkRows)) {
-            return false;
+            return diag.Fail("BuildAction");
         }
 
         const uint16_t dashTrCnt = BuildSawagiriDashTransitions(
             &src16bcTrPtrs[src16bcTrStart], src16bcTrCnt,
             g_SawagiriDashCtrlRow, g_SawagiriDashHitRow, g_SawagiriDashMissRow,
             g_SawagiriDashTrPtrs, 128);
-        if (!dashTrCnt) return false;
+        if (!dashTrCnt) return diag.Fail("BuildTransitions");
 
         for (size_t i = 0; i < 3; ++i)
             g_SawagiriDashAtkPtrs[i] = reinterpret_cast<uint64_t>(g_SawagiriDashAtkRows[i]);
@@ -2058,21 +2189,23 @@ static bool SafePatchSawagiriActions(uint8_t* f0Dash, uint8_t* f0Sheathe,
         commitF0(f0Dash, g_SawagiriDashD20, g_SawagiriDashAtkPtrs, 3u,
                  reinterpret_cast<uint64_t>(g_SawagiriDashTrPtrs),
                  static_cast<uint32_t>(dashTrCnt) << 16);
-        return true;
+        return PatchStatus::Patched;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        return diag.Fail("Exception");
     }
 }
 
-static bool SafePatchLBYRouter(uint8_t* f0Router, bool addGodai, bool addPurpleThunder,
-                               bool addSawagiri) {
-    if (!f0Router || (!addGodai && !addPurpleThunder && !addSawagiri)) return false;
+static PatchStatus SafePatchLBYRouter(uint8_t* f0Router, bool addGodai, bool addPurpleThunder,
+                                      bool addSawagiri, PatchDiag& diag) {
+    if (!f0Router) return diag.Fail("MissingRouter");
     __try {
         const auto* origPtrs = detail::ReadField<const uint64_t*>(f0Router + 0x50);
         const uint16_t origStart = detail::ReadField<uint16_t>(f0Router + 0x58);
         const uint16_t origCnt = detail::ReadField<uint16_t>(f0Router + 0x5A);
+        diag.origCnt = origCnt;
         const bool isOurBuf = (origPtrs == g_LBYRouterPtrs[0] || origPtrs == g_LBYRouterPtrs[1]);
-        if (!origPtrs || origCnt < 1 || origCnt > (isOurBuf ? 120u : 64u)) return false;
+        if (!origPtrs || origCnt < 1 || origCnt > (isOurBuf ? 128u : 120u) ||
+            (isOurBuf && origStart + origCnt > 128)) return diag.Fail("InvalidSlice");
         const uint64_t* rows = &origPtrs[origStart];
 
         const uint64_t godaiPtr = reinterpret_cast<uint64_t>(g_GodaiRouterRow);
@@ -2081,7 +2214,7 @@ static bool SafePatchLBYRouter(uint8_t* f0Router, bool addGodai, bool addPurpleT
         const bool needGodai = addGodai && !RouterContainsRowPtr(rows, origCnt, godaiPtr);
         const bool needPurple = addPurpleThunder && !RouterContainsRowPtr(rows, origCnt, purplePtr);
         const bool needSawagiri = addSawagiri && !RouterContainsRowPtr(rows, origCnt, sawagiriPtr);
-        if (!needGodai && !needPurple && !needSawagiri) return false;
+        if (!needGodai && !needPurple && !needSawagiri) return PatchStatus::AlreadyPatched;
 
         const uint8_t* templateRow = nullptr;
         for (uint16_t i = 0; i < origCnt; ++i) {
@@ -2115,7 +2248,7 @@ static bool SafePatchLBYRouter(uint8_t* f0Router, bool addGodai, bool addPurpleT
 
         uint64_t* dstBuf = (origPtrs == g_LBYRouterPtrs[0]) ? g_LBYRouterPtrs[1] : g_LBYRouterPtrs[0];
         const uint16_t newCnt = BuildRouterPtrsEnsuringRows(rows, origCnt, desired, desiredCnt, dstBuf, 128);
-        if (!newCnt) return false;
+        if (!newCnt) return diag.Fail("Capacity");
 
         MemoryBarrier();
         *reinterpret_cast<volatile uint32_t*>(f0Router + 0x58) = 0u;
@@ -2125,35 +2258,37 @@ static bool SafePatchLBYRouter(uint8_t* f0Router, bool addGodai, bool addPurpleT
         MemoryBarrier();
         *reinterpret_cast<volatile uint32_t*>(f0Router + 0x58) =
             static_cast<uint32_t>(newCnt) << 16;
-        return true;
+        return PatchStatus::Patched;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        return diag.Fail("Exception");
     }
 }
 
-static bool SafePatchDragonFlashSlashes(uint8_t* f0Target, const uint8_t* f0ZanteiSlashes) {
-    if (!f0Target || !f0ZanteiSlashes) return false;
+static PatchStatus SafePatchDragonFlashSlashes(uint8_t* f0Target, const uint8_t* f0ZanteiSlashes, PatchDiag& diag) {
+    if (!f0Target || !f0ZanteiSlashes) return diag.Fail("MissingActionOrSource");
     __try {
         const auto* curD20 = detail::ReadField<const uint8_t*>(f0Target + 0x20);
         const auto* curAtkPtrs = detail::ReadField<const uint64_t*>(f0Target + 0x40);
-        if (curD20 == g_DragonFlashSlashD20 && curAtkPtrs == g_DragonFlashSlashAtkPtrs)
-            return false;
+        if (curD20 == g_DragonFlashSlashD20 && curAtkPtrs == g_DragonFlashSlashAtkPtrs &&
+            detail::ReadField<uint16_t>(f0Target + 0x4A) == 5 &&
+            detail::ReadField<uint64_t>(f0Target + 0x50) && detail::ReadField<uint16_t>(f0Target + 0x5A))
+            return PatchStatus::AlreadyPatched;
 
         const auto* srcD20 = detail::ReadField<const uint8_t*>(f0ZanteiSlashes + 0x20);
-        if (!srcD20) return false;
+        if (!srcD20) return diag.Fail("MissingD20");
         const auto* srcAtkPtrs = detail::ReadField<const uint64_t*>(f0ZanteiSlashes + 0x40);
         const uint16_t srcAtkStart = detail::ReadField<uint16_t>(f0ZanteiSlashes + 0x48);
         const uint16_t srcAtkCnt = detail::ReadField<uint16_t>(f0ZanteiSlashes + 0x4A);
-        if (!srcAtkPtrs || srcAtkCnt < 5) return false;
+        if (!srcAtkPtrs || srcAtkCnt < 5) return diag.Fail("InvalidAttackSource");
 
         const uint64_t srcTrPtr = detail::ReadField<uint64_t>(f0ZanteiSlashes + 0x50);
         const uint32_t srcTrSlice = detail::ReadField<uint32_t>(f0ZanteiSlashes + 0x58);
-        if (!srcTrPtr || (srcTrSlice >> 16) == 0u) return false;
+        if (!srcTrPtr || (srcTrSlice >> 16) == 0u) return diag.Fail("InvalidTransitions");
 
-        if (!BuildDragonFlashSlashD20(srcD20, g_DragonFlashSlashD20)) return false;
+        if (!BuildDragonFlashSlashD20(srcD20, g_DragonFlashSlashD20)) return diag.Fail("BuildD20");
         for (size_t k = 0; k < 5; ++k) {
             const auto* srcAtk = reinterpret_cast<const uint8_t*>(srcAtkPtrs[srcAtkStart + k]);
-            if (!srcAtk) return false;
+            if (!srcAtk) return diag.Fail("MissingAttackRow");
             std::memcpy(g_DragonFlashSlashAtkRows[k], srcAtk, kAttackRowSize);
             PatchDragonFlashSlashAtkRow(g_DragonFlashSlashAtkRows[k], g_cfg);
             g_DragonFlashSlashAtkPtrs[k] = reinterpret_cast<uint64_t>(g_DragonFlashSlashAtkRows[k]);
@@ -2175,20 +2310,27 @@ static bool SafePatchDragonFlashSlashes(uint8_t* f0Target, const uint8_t* f0Zant
         *reinterpret_cast<volatile uint64_t*>(f0Target + 0x50) = srcTrPtr;
         MemoryBarrier();
         *reinterpret_cast<volatile uint32_t*>(f0Target + 0x58) = srcTrSlice;
-        return true;
+        return PatchStatus::Patched;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        return diag.Fail("Exception");
     }
 }
 
-static bool SafePatchQuickLBXRouterForDragonFlash(uint8_t* f0Router) {
-    if (!f0Router) return false;
+static PatchStatus SafePatchQuickLBXRouterForDragonFlash(uint8_t* f0Router, PatchDiag& diag) {
+    if (!f0Router) return diag.Fail("MissingRouter");
     __try {
         const auto* origPtrs = detail::ReadField<const uint64_t*>(f0Router + 0x50);
-        if (origPtrs == g_QuickLBXRouterPtrs) return false;
         const uint16_t origStart = detail::ReadField<uint16_t>(f0Router + 0x58);
         const uint16_t origCnt = detail::ReadField<uint16_t>(f0Router + 0x5A);
-        if (!origPtrs || origCnt < 1 || origCnt > 64) return false;
+        diag.origCnt = origCnt;
+        if (origPtrs == g_QuickLBXRouterPtrs) {
+            if (!origCnt || origCnt > 121) return diag.Fail("InvalidSlice");
+            if (!origStart) return PatchStatus::AlreadyPatched;
+            if (origStart != 1 || origCnt > 120) return diag.Fail("InvalidSlice");
+            *reinterpret_cast<volatile uint32_t*>(f0Router + 0x58) = (origCnt + 1u) << 16;
+            return PatchStatus::Patched;
+        }
+        if (!origPtrs || origCnt < 1 || origCnt > 120) return diag.Fail("InvalidSlice");
         const uint64_t* rows = &origPtrs[origStart];
 
         const uint8_t* templateRow = nullptr;
@@ -2206,7 +2348,7 @@ static bool SafePatchQuickLBXRouterForDragonFlash(uint8_t* f0Router) {
         const uint64_t added[] = {reinterpret_cast<uint64_t>(g_DragonFlashQuickLBXRow)};
         const uint16_t newCnt =
             detail::InsertRowPtrs(rows, origCnt, 0, added, g_QuickLBXRouterPtrs, 128);
-        if (!newCnt) return false;
+        if (!newCnt) return diag.Fail("Capacity");
 
         MemoryBarrier();
         *reinterpret_cast<volatile uint32_t*>(f0Router + 0x58) = 0u;
@@ -2215,17 +2357,18 @@ static bool SafePatchQuickLBXRouterForDragonFlash(uint8_t* f0Router) {
             reinterpret_cast<uint64_t>(g_QuickLBXRouterPtrs);
         MemoryBarrier();
         *reinterpret_cast<volatile uint32_t*>(f0Router + 0x58) = static_cast<uint32_t>(newCnt) << 16;
-        return true;
+        return PatchStatus::Patched;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        return diag.Fail("Exception");
     }
 }
 
-static bool SafePatchDragonFlashDash(uint8_t* f0Dash, const uint8_t* f0YashaInstant) {
-    if (!f0Dash) return false;
+static PatchStatus SafePatchDragonFlashDash(uint8_t* f0Dash, const uint8_t* f0YashaInstant, PatchDiag& diag) {
+    if (!f0Dash) return diag.Fail("MissingAction");
     __try {
         bool changed = false;
         auto* d20 = detail::ReadField<uint8_t*>(f0Dash + 0x20);
+        if (!d20) return diag.Fail("MissingD20");
         if (PatchDragonFlashDashD20(d20, g_cfg))
             changed = true;
 
@@ -2279,32 +2422,38 @@ static bool SafePatchDragonFlashDash(uint8_t* f0Dash, const uint8_t* f0YashaInst
                 }
             }
         }
-        return changed;
+        if (detail::ReadField<const uint64_t*>(f0Dash + 0x40) != g_DragonFlashAtkPtrs ||
+            detail::ReadField<uint16_t>(f0Dash + 0x4A) != 1 ||
+            detail::ReadField<const uint64_t*>(f0Dash + 0x50) != g_DragonFlashDashPtrs ||
+            !detail::ReadField<uint16_t>(f0Dash + 0x5A)) return diag.Fail("IncompleteDash");
+        return changed ? PatchStatus::Patched : PatchStatus::AlreadyPatched;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        return diag.Fail("Exception");
     }
 }
 
-static bool SafePatchAshinaIchimonji(uint8_t* f0Target, const uint8_t* f0ShadowMoon) {
-    if (!f0Target || !f0ShadowMoon) return false;
+static PatchStatus SafePatchAshinaIchimonji(uint8_t* f0Target, const uint8_t* f0ShadowMoon, PatchDiag& diag) {
+    if (!f0Target || !f0ShadowMoon) return diag.Fail("MissingActionOrSource");
     __try {
         const auto* srcD20 = detail::ReadField<const uint8_t*>(f0ShadowMoon + 0x20);
         if (!srcD20 || detail::ReadField<uint32_t>(srcD20 + 0xDC) != kSkillKeyShadowMoon)
-            return false;
+            return diag.Fail("InvalidShadowMoonD20");
 
         const auto* curAtkPtrs = detail::ReadField<const uint64_t*>(f0Target + 0x40);
         const auto* curD20 = detail::ReadField<const uint8_t*>(f0Target + 0x20);
-        if (curAtkPtrs == g_AshinaAtkPtrs && curD20 == g_AshinaD20)
-            return false;
+        if (curAtkPtrs == g_AshinaAtkPtrs && curD20 == g_AshinaD20 &&
+            detail::ReadField<uint16_t>(f0Target + 0x4A) == 3 &&
+            detail::ReadField<uint64_t>(f0Target + 0x50) && detail::ReadField<uint16_t>(f0Target + 0x5A))
+            return PatchStatus::AlreadyPatched;
 
         const auto* srcAtkPtrs = detail::ReadField<const uint64_t*>(f0ShadowMoon + 0x40);
         const uint16_t srcAtkStart = detail::ReadField<uint16_t>(f0ShadowMoon + 0x48);
         const uint16_t srcAtkCnt = detail::ReadField<uint16_t>(f0ShadowMoon + 0x4A);
-        if (!srcAtkPtrs || srcAtkCnt < 3) return false;
+        if (!srcAtkPtrs || srcAtkCnt < 3) return diag.Fail("InvalidAttackSource");
 
         for (size_t k = 0; k < 3; ++k) {
             const auto* srcAtk = reinterpret_cast<const uint8_t*>(srcAtkPtrs[srcAtkStart + k]);
-            if (!srcAtk) return false;
+            if (!srcAtk) return diag.Fail("MissingAttackRow");
             std::memcpy(g_AshinaAtkRows[k], srcAtk, kAttackRowSize);
             g_AshinaAtkPtrs[k] = reinterpret_cast<uint64_t>(g_AshinaAtkRows[k]);
         }
@@ -2312,8 +2461,8 @@ static bool SafePatchAshinaIchimonji(uint8_t* f0Target, const uint8_t* f0ShadowM
 
         const uint64_t srcTrPtr = detail::ReadField<uint64_t>(f0ShadowMoon + 0x50);
         const uint32_t srcTrSlice = detail::ReadField<uint32_t>(f0ShadowMoon + 0x58);
-        if (!srcTrPtr || (srcTrSlice >> 16) == 0u) return false;
-        if (!BuildAshinaIchimonjiD20(srcD20, g_AshinaD20)) return false;
+        if (!srcTrPtr || (srcTrSlice >> 16) == 0u) return diag.Fail("InvalidTransitions");
+        if (!BuildAshinaIchimonjiD20(srcD20, g_AshinaD20)) return diag.Fail("BuildD20");
 
         MemoryBarrier();
         *reinterpret_cast<volatile uint64_t*>(f0Target + 0x20) =
@@ -2331,20 +2480,23 @@ static bool SafePatchAshinaIchimonji(uint8_t* f0Target, const uint8_t* f0ShadowM
         *reinterpret_cast<volatile uint64_t*>(f0Target + 0x50) = srcTrPtr;
         MemoryBarrier();
         *reinterpret_cast<volatile uint32_t*>(f0Target + 0x58) = srcTrSlice;
-        return true;
+        return PatchStatus::Patched;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        return diag.Fail("Exception");
     }
 }
 
-static bool SafePatchHoldYRouter(uint8_t* f0Router, bool addAshina, bool addShihogiri, bool addGodai) {
-    if (!f0Router || (!addAshina && !addShihogiri && !addGodai)) return false;
+static PatchStatus SafePatchHoldYRouter(uint8_t* f0Router, bool addAshina, bool addShihogiri, bool addGodai,
+                                        PatchDiag& diag) {
+    if (!f0Router) return diag.Fail("MissingRouter");
     __try {
         const auto* origPtrs = detail::ReadField<const uint64_t*>(f0Router + 0x50);
         const uint16_t origStart = detail::ReadField<uint16_t>(f0Router + 0x58);
         const uint16_t origCnt = detail::ReadField<uint16_t>(f0Router + 0x5A);
+        diag.origCnt = origCnt;
         const bool isOurBuf = (origPtrs == g_HoldYRouterPtrs[0] || origPtrs == g_HoldYRouterPtrs[1]);
-        if (!origPtrs || origCnt < 4 || origCnt > (isOurBuf ? 120u : 64u)) return false;
+        if (!origPtrs || origCnt < 4 || origCnt > (isOurBuf ? 128u : 120u) ||
+            (isOurBuf && origStart + origCnt > 128)) return diag.Fail("InvalidSlice");
         const uint64_t* rows = &origPtrs[origStart];
 
         const uint64_t ashinaPtr = reinterpret_cast<uint64_t>(g_AshinaHoldYRow);
@@ -2353,7 +2505,7 @@ static bool SafePatchHoldYRouter(uint8_t* f0Router, bool addAshina, bool addShih
         const bool needAshina = addAshina && !RouterContainsRowPtr(rows, origCnt, ashinaPtr);
         const bool needShihogiri = addShihogiri && !RouterContainsRowPtr(rows, origCnt, shihogiriPtr);
         const bool needGodai = addGodai && !RouterContainsRowPtr(rows, origCnt, godaiPtr);
-        if (!needAshina && !needShihogiri && !needGodai) return false;
+        if (!needAshina && !needShihogiri && !needGodai) return PatchStatus::AlreadyPatched;
 
         const uint8_t* templateRow = nullptr;
         for (uint16_t i = 0; i < origCnt; ++i) {
@@ -2388,7 +2540,7 @@ static bool SafePatchHoldYRouter(uint8_t* f0Router, bool addAshina, bool addShih
 
         uint64_t* dstBuf = (origPtrs == g_HoldYRouterPtrs[0]) ? g_HoldYRouterPtrs[1] : g_HoldYRouterPtrs[0];
         const uint16_t newCnt = BuildRouterPtrsEnsuringRows(rows, origCnt, desired, desiredCnt, dstBuf, 128);
-        if (!newCnt) return false;
+        if (!newCnt) return diag.Fail("Capacity");
 
         MemoryBarrier();
         *reinterpret_cast<volatile uint32_t*>(f0Router + 0x58) = 0u;
@@ -2398,17 +2550,46 @@ static bool SafePatchHoldYRouter(uint8_t* f0Router, bool addAshina, bool addShih
         MemoryBarrier();
         *reinterpret_cast<volatile uint32_t*>(f0Router + 0x58) =
             static_cast<uint32_t>(newCnt) << 16;
-        return true;
+        return PatchStatus::Patched;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        return diag.Fail("Exception");
     }
 }
 
-static bool SafeTryPatchActiveKatanaMoveset(unsigned* applied) {
+// Only our prepended entries can outlive a failed action or an evicted source bundle.
+static void SafeWithdrawRouterRow(uint8_t* router, const uint8_t* row, uint64_t (*buffers)[128]) {
+    if (!router) return;
+    __try {
+        const auto* ptrs = detail::ReadField<const uint64_t*>(router + 0x50);
+        const uint16_t start = detail::ReadField<uint16_t>(router + 0x58);
+        const uint16_t count = detail::ReadField<uint16_t>(router + 0x5A);
+        if (start || !count || count > 128) return;
+        if (!buffers) {
+            if (ptrs == g_QuickLBXRouterPtrs)
+                *reinterpret_cast<volatile uint32_t*>(router + 0x58) = ((count - 1u) << 16) | 1u;
+            return;
+        }
+        if (ptrs != buffers[0] && ptrs != buffers[1]) return;
+        for (uint16_t i = 0; i < count; ++i) {
+            if (ptrs[i] != reinterpret_cast<uint64_t>(row)) continue;
+            auto* dst = ptrs == buffers[0] ? buffers[1] : buffers[0];
+            std::memcpy(dst, ptrs, i * sizeof(uint64_t));
+            std::memcpy(dst + i, ptrs + i + 1, (count - i - 1) * sizeof(uint64_t));
+            MemoryBarrier();
+            *reinterpret_cast<volatile uint32_t*>(router + 0x58) = 0;
+            MemoryBarrier();
+            *reinterpret_cast<volatile uint64_t*>(router + 0x50) = reinterpret_cast<uint64_t>(dst);
+            MemoryBarrier();
+            *reinterpret_cast<volatile uint32_t*>(router + 0x58) = (count - 1u) << 16;
+            return;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+static bool SafeTryPatchActiveKatanaMoveset(uint8_t* f0Start, uint16_t f0Count, unsigned* applied,
+                                           std::ostream& log) {
     *applied = 0;
-    uint8_t* f0Start = nullptr;
-    uint16_t f0Count = 0;
-    if (!SafeGetKatanaTable(&f0Start, &f0Count)) return false;
     __try {
         uint8_t* f0LBXRouter = nullptr;
         uint8_t* f0LBYRouter = nullptr;
@@ -2490,79 +2671,93 @@ static bool SafeTryPatchActiveKatanaMoveset(unsigned* applied) {
             }
         }
 
-        // Patch target actions before redirecting their routers so no frame can enter an unpatched slot.
-        if (g_cfg.dragonFlashEnabled && f0DragonFlashDash && f0DragonFlashSlashes && f0ZanteiHeavySlashes) {
-            if (SafePatchDragonFlashSlashes(f0DragonFlashSlashes, f0ZanteiHeavySlashes))
-                *applied |= kPatchedDragonFlashSlashes;
-            if (SafePatchDragonFlashDash(f0DragonFlashDash, f0YashaInstant))
-                *applied |= kPatchedDragonFlashDash;
-            if (f0QuickLBXRouter && SafePatchQuickLBXRouterForDragonFlash(f0QuickLBXRouter))
-                *applied |= kPatchedQuickLBXRouter;
+        // Only the watcher owns this log mask. AlreadyPatched is ready but not a new write.
+        static unsigned loggedFailures = 0;
+        PatchDiag actionDiag{};
+        const auto record = [&](PatchStatus status, unsigned bit, const char* skill,
+                                const PatchDiag* router = nullptr) {
+            if (status == PatchStatus::Patched) *applied |= bit;
+            if (status != PatchStatus::Failed) return true;
+            if (!(loggedFailures & bit)) {
+                loggedFailures |= bit;
+                if (router) {
+                    log << "[Router] skill=" << skill << " id=0x" << std::hex << router->id
+                        << std::dec << " origCnt=" << router->origCnt << " reason=" << router->reason;
+                } else {
+                    log << "[Action] skill=" << skill << " status=Failed reason=" << actionDiag.reason;
+                }
+                log << std::endl;
+            }
+            return false;
+        };
+
+        if (g_cfg.dragonFlashEnabled) {
+            const bool slashes = record(SafePatchDragonFlashSlashes(f0DragonFlashSlashes, f0ZanteiHeavySlashes, actionDiag),
+                                        kPatchedDragonFlashSlashes, "DragonFlashSlashes");
+            if (slashes && record(SafePatchDragonFlashDash(f0DragonFlashDash, f0YashaInstant, actionDiag),
+                                  kPatchedDragonFlashDash, "DragonFlashDash")) {
+                PatchDiag diag{kActionQuickLBXRouter};
+                record(SafePatchQuickLBXRouterForDragonFlash(f0QuickLBXRouter, diag),
+                       kPatchedQuickLBXRouter, "DragonFlash", &diag);
+            } else {
+                SafeWithdrawRouterRow(f0QuickLBXRouter, g_DragonFlashQuickLBXRow, nullptr);
+            }
         }
 
-        if (g_cfg.ashinaIchimonjiEnabled && f0AshinaAction && f0ShadowMoon) {
-            if (SafePatchAshinaIchimonji(f0AshinaAction, f0ShadowMoon))
-                *applied |= kPatchedAshinaAction;
-        }
-
-        const bool godaiReady = g_cfg.godaiRintenEnabled &&
-                                g_GodaiAssetsReady.load(std::memory_order_acquire) &&
-                                f0GodaiTarget && f0Shihogiri;
-        if (godaiReady) {
-            if (SafePatchGodaiRintenAction(f0GodaiTarget, f0Shihogiri))
-                *applied |= kPatchedGodaiAction;
-        }
-
-        const bool purpleThunderReady = g_cfg.purpleThunderEnabled &&
-                                        g_KuniAssetsReady.load(std::memory_order_acquire) &&
-                                        f0PurpleSpin && f0SoumakiSlashes;
-        if (purpleThunderReady) {
-            if (SafePatchPurpleThunderKuniAction(f0PurpleSpin, f0SoumakiSlashes))
-                *applied |= kPatchedPurpleThunderAction;
-        }
-
+        const bool ashinaReady = g_cfg.ashinaIchimonjiEnabled &&
+            record(SafePatchAshinaIchimonji(f0AshinaAction, f0ShadowMoon, actionDiag), kPatchedAshinaAction, "AshinaIchimonji");
+        const bool godaiReady = g_cfg.godaiRintenEnabled && g_GodaiAssetsReady.load(std::memory_order_acquire) &&
+            record(SafePatchGodaiRintenAction(f0GodaiTarget, f0Shihogiri, actionDiag), kPatchedGodaiAction, "GodaiRinten");
+        const bool purpleThunderReady = g_cfg.purpleThunderEnabled && g_KuniAssetsReady.load(std::memory_order_acquire) &&
+            record(SafePatchPurpleThunderKuniAction(f0PurpleSpin, f0SoumakiSlashes, actionDiag),
+                   kPatchedPurpleThunderAction, "PurpleThunder");
         const bool sawagiriReady = g_cfg.sawagiriDashEnabled &&
-                                   f0SawagiriDash && f0SawagiriSheathe &&
-                                   f0SawagiriSlashSrc && f0SawagiriProbeSrc && f0SoumakiSlashes;
-        if (sawagiriReady) {
-            if (SafePatchSawagiriActions(f0SawagiriDash, f0SawagiriSheathe,
-                                         f0SawagiriSlashSrc, f0SawagiriProbeSrc, f0SoumakiSlashes))
-                *applied |= kPatchedSawagiriAction;
+            record(SafePatchSawagiriActions(f0SawagiriDash, f0SawagiriSheathe,
+                                            f0SawagiriSlashSrc, f0SawagiriProbeSrc, f0SoumakiSlashes, actionDiag),
+                   kPatchedSawagiriAction, "Sawagiri");
+        const bool shihogiriReady = g_cfg.shihogiriEnabled && f0Shihogiri;
+
+        if (g_cfg.ashinaIchimonjiEnabled && !ashinaReady)
+            SafeWithdrawRouterRow(f0HoldYRouter, g_AshinaHoldYRow, g_HoldYRouterPtrs);
+        if (g_cfg.godaiRintenEnabled && !godaiReady) {
+            if (g_cfg.godaiRintenCommandSlot == 0x28u)
+                SafeWithdrawRouterRow(f0LBXRouter, g_GodaiRouterRow, g_LBXRouterPtrs);
+            else if (g_cfg.godaiRintenCommandSlot == 0x31u)
+                SafeWithdrawRouterRow(f0LBYRouter, g_GodaiRouterRow, g_LBYRouterPtrs);
+            else if (g_cfg.godaiRintenCommandSlot == 0x03u)
+                SafeWithdrawRouterRow(f0HoldYRouter, g_GodaiRouterRow, g_HoldYRouterPtrs);
+        }
+        if (g_cfg.purpleThunderEnabled && !purpleThunderReady)
+            SafeWithdrawRouterRow(f0LBYRouter, g_PurpleThunderLBYRow, g_LBYRouterPtrs);
+        if (g_cfg.sawagiriDashEnabled && !sawagiriReady)
+            SafeWithdrawRouterRow(f0LBYRouter, g_SawagiriLBYRow, g_LBYRouterPtrs);
+
+        const bool addShihogiriOnLBX = shihogiriReady && g_cfg.shihogiriCommandSlot == 0x28u;
+        const bool addGodaiOnLBX = godaiReady && g_cfg.godaiRintenCommandSlot == 0x28u;
+        if (addShihogiriOnLBX || addGodaiOnLBX) {
+            PatchDiag diag{kActionLBXRouter};
+            const auto status = SafePatchLBXRouter(f0LBXRouter, addShihogiriOnLBX, addGodaiOnLBX, diag);
+            if (addShihogiriOnLBX) record(status, kPatchedLBX, "Shihogiri", &diag);
+            if (addGodaiOnLBX) record(status, kPatchedGodaiRouter, "GodaiRinten", &diag);
         }
 
-        const bool addShihogiriOnLBX =
-            g_cfg.shihogiriEnabled && g_cfg.shihogiriCommandSlot == 0x28u;
-        const bool addGodaiOnLBX =
-            godaiReady && g_cfg.godaiRintenCommandSlot == 0x28u;
-        if (f0LBXRouter && (addShihogiriOnLBX || addGodaiOnLBX)) {
-            if (SafePatchLBXRouter(f0LBXRouter, addShihogiriOnLBX, addGodaiOnLBX)) {
-                if (addShihogiriOnLBX) *applied |= kPatchedLBX;
-                if (addGodaiOnLBX) *applied |= kPatchedGodaiRouter;
-            }
+        const bool addGodaiOnLBY = godaiReady && g_cfg.godaiRintenCommandSlot == 0x31u;
+        if (addGodaiOnLBY || purpleThunderReady || sawagiriReady) {
+            PatchDiag diag{kActionLBYRouter};
+            const auto status = SafePatchLBYRouter(f0LBYRouter, addGodaiOnLBY, purpleThunderReady, sawagiriReady, diag);
+            if (addGodaiOnLBY) record(status, kPatchedGodaiRouter, "GodaiRinten", &diag);
+            if (purpleThunderReady) record(status, kPatchedPurpleThunderRouter, "PurpleThunder", &diag);
+            if (sawagiriReady) record(status, kPatchedSawagiriRouter, "Sawagiri", &diag);
         }
 
-        const bool addGodaiOnLBY =
-            godaiReady && g_cfg.godaiRintenCommandSlot == 0x31u;
-        if (f0LBYRouter && (addGodaiOnLBY || purpleThunderReady || sawagiriReady)) {
-            if (SafePatchLBYRouter(f0LBYRouter, addGodaiOnLBY, purpleThunderReady, sawagiriReady)) {
-                if (addGodaiOnLBY) *applied |= kPatchedGodaiRouter;
-                if (purpleThunderReady) *applied |= kPatchedPurpleThunderRouter;
-                if (sawagiriReady) *applied |= kPatchedSawagiriRouter;
-            }
-        }
-
-        const bool addShihogiriOnHoldY =
-            g_cfg.shihogiriEnabled && g_cfg.shihogiriCommandSlot == 0x03u;
-        const bool addAshinaOnHoldY =
-            g_cfg.ashinaIchimonjiEnabled && f0AshinaAction && f0ShadowMoon;
-        const bool addGodaiOnHoldY =
-            godaiReady && g_cfg.godaiRintenCommandSlot == 0x03u;
-        if (f0HoldYRouter && (addAshinaOnHoldY || addShihogiriOnHoldY || addGodaiOnHoldY)) {
-            if (SafePatchHoldYRouter(f0HoldYRouter, addAshinaOnHoldY, addShihogiriOnHoldY, addGodaiOnHoldY)) {
-                if (addAshinaOnHoldY) *applied |= kPatchedHoldYRouter;
-                if (addShihogiriOnHoldY) *applied |= kPatchedLBX;
-                if (addGodaiOnHoldY) *applied |= kPatchedGodaiRouter;
-            }
+        const bool addShihogiriOnHoldY = shihogiriReady && g_cfg.shihogiriCommandSlot == 0x03u;
+        const bool addGodaiOnHoldY = godaiReady && g_cfg.godaiRintenCommandSlot == 0x03u;
+        if (ashinaReady || addShihogiriOnHoldY || addGodaiOnHoldY) {
+            PatchDiag diag{kActionHoldXRouter};
+            const auto status = SafePatchHoldYRouter(f0HoldYRouter, ashinaReady, addShihogiriOnHoldY, addGodaiOnHoldY, diag);
+            if (ashinaReady) record(status, kPatchedHoldYRouter, "AshinaIchimonji", &diag);
+            if (addShihogiriOnHoldY) record(status, kPatchedLBX, "Shihogiri", &diag);
+            if (addGodaiOnHoldY) record(status, kPatchedGodaiRouter, "GodaiRinten", &diag);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         // Preserve any changes already made before the active moveset changed.
@@ -2607,11 +2802,37 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
         if (elapsed < kPollMs) ::Sleep(kPollMs - elapsed);
     }
     if (g_stopFlag.load()) return 0;
+    const auto logMatchCount = [&](const char* name, const char* pattern) {
+        const size_t count = SafeAobMatchCount(textBase, textSize, pattern);
+        log << "[AOB] name=" << name << " matchCount=";
+        if (count == SIZE_MAX) log << "unreadable";
+        else log << count;
+        log << std::endl;
+    };
     if (!found) {
+        logMatchCount("ParamMgr", kAobParamMgr);
+        logMatchCount("UnlockMgrRef", kAobUnlockMgrRef);
+        logMatchCount("HasSkillLearned", kAobHasSkillLearned);
+        logMatchCount("GetSkillLevel", kAobGetSkillLevel);
+        logMatchCount("ActorMgr", kAobActorMgr);
         log << "Timed out waiting for five unique signatures in Nioh3.exe .text" << std::endl;
         return 1;
     }
     log << "Resolved all five signatures" << std::endl;
+    if (!targets.fn_MasterSpawnEffect) logMatchCount("MasterSpawnEffect", kAobMasterSpawnEffect);
+    if (!targets.fn_OnActionChange) logMatchCount("OnActionChange", kAobOnActionChange);
+    if (!targets.fn_QueueHit) logMatchCount("QueueHit", kAobQueueHit);
+    if (!targets.fn_ActorTeleportPos) logMatchCount("ActorTeleportPos", kAobActorTeleportPos);
+    if (!targets.fn_ActorSyncRot) logMatchCount("ActorSyncRot", kAobActorSyncRot);
+    if (!targets.fn_WorldRaycast) logMatchCount("WorldRaycast", kAobWorldRaycast);
+    if (!targets.fn_GetLocalizedText) logMatchCount("GetLocalizedText", kAobGetLocalizedText);
+    if (!g_GlobalResMgrPtrAddr) logMatchCount("GlobalResMgr", kAobGlobalResMgr);
+    if (!targets.fn_LookupG1AInBank) logMatchCount("LookupG1AInBank", kAobLookupG1AInBank);
+    if (!targets.fn_TmgGetClip) logMatchCount("TmgGetClip", kAobTmgGetClip);
+    if (!targets.fn_AcquireBundle) logMatchCount("AcquireBundle", kAobAcquireBundle);
+    if (!targets.fn_ReleaseBundle) logMatchCount("ReleaseBundle", kAobReleaseBundle);
+    if (!targets.fn_GetLoadCtx) logMatchCount("GetLoadCtx", kAobGetLoadCtx);
+    if (!targets.fn_LookupF0Row) logMatchCount("LookupF0Row", kAobLookupF0Row);
 
     const bool needSkillHooks = g_cfg.shihogiriEnabled ||
                                 (g_cfg.ashinaIchimonjiEnabled && g_cfg.ashinaAutoUnlock) ||
@@ -2625,6 +2846,10 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
 
     if (needSkillHooks) {
         if (!SafeInstallSkillHooks(&targets)) {
+            LogHookFailure(log, "IsSkillUnlocked", targets.fn_IsSkillUnlocked,
+                           "4C 8B 19 44 0F B7 D2 33 C9 66 89 54 24 10 ?? ??");
+            LogHookFailure(log, "HasSkillLearned", targets.fn_HasSkillLearned, kAobHasSkillLearned);
+            LogHookFailure(log, "GetSkillLevel", targets.fn_GetSkillLevel, kAobGetSkillLevel);
             log << "Skill unlock hook installation failed (prologue mismatch or hook error)" << std::endl;
             return 1;
         }
@@ -2638,22 +2863,83 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
             SafeInstallGetLocalizedTextHook(targets.fn_GetLocalizedText)) {
             log << "Installed GetLocalizedText hook for custom standalone skills" << std::endl;
         } else {
+            LogHookFailure(log, "GetLocalizedText", targets.fn_GetLocalizedText, kAobGetLocalizedText);
             log << "Warning: GetLocalizedText hook unavailable; custom UI text may fall back"
                 << std::endl;
         }
     }
 
-    if (needC4Patch) {
-        while (!g_stopFlag.load() && !SafeTryPatchC4()) ::Sleep(kPollMs);
-        if (g_stopFlag.load()) return 0;
-        log << "Patched C4/SkillText tables ("
+    bool c4Patched = !needC4Patch;
+    uint64_t c4Start = ::GetTickCount64();
+    const char* lastC4Failure = nullptr;
+    const auto watchParamTables = [&]() {
+        HWND hwnd = g_gameHwnd.load();
+        if (hwnd && !::IsWindow(hwnd)) {
+            SafeRestoreParamTablesTemporarily(hwnd);
+            return;
+        }
+        if (!hwnd) {
+            const HWND retiring = g_retiringHwnd.load();
+            if (retiring && !::IsWindow(retiring)) g_retiringHwnd.store(nullptr);
+            hwnd = FindMainGameWindow();
+            if (hwnd) g_gameHwnd.store(hwnd);
+        }
+        if (hwnd && !g_wndHook.load()) {
+            const DWORD tid = ::GetWindowThreadProcessId(hwnd, nullptr);
+            if (tid) {
+                HHOOK hook = ::SetWindowsHookExW(WH_CALLWNDPROC, &GameWindowCallWndProc, nullptr, tid);
+                if (!hook && g_SelfModule)
+                    hook = ::SetWindowsHookExW(WH_CALLWNDPROC, &GameWindowCallWndProc, g_SelfModule, tid);
+                ::AcquireSRWLockExclusive(&g_paramLock);
+                const bool attached = hook && g_gameHwnd.load() == hwnd && !g_shuttingDown.load();
+                if (attached) g_wndHook.store(hook);
+                ::ReleaseSRWLockExclusive(&g_paramLock);
+                if (!attached && hook) ::UnhookWindowsHookEx(hook);
+                if (!::IsWindow(hwnd)) {
+                    SafeRestoreParamTablesTemporarily(hwnd);
+                    return;
+                }
+                if (attached) log << "[Window] WH_CALLWNDPROC attached hwnd=" << hwnd << std::endl;
+            }
+        }
+
+        C4Diag diag{};
+        ::AcquireSRWLockExclusive(&g_paramLock);
+        const bool recovering = g_paramTablesPaused;
+        if (g_shuttingDown.load() || (recovering && !g_wndHook.load()) || (!recovering && c4Patched)) {
+            ::ReleaseSRWLockExclusive(&g_paramLock);
+            return;
+        }
+        if (recovering && c4Patched) c4Start = ::GetTickCount64();
+        c4Patched = !needC4Patch || SafeTryPatchC4(diag);
+        if (c4Patched) g_paramTablesPaused = false;
+        ::ReleaseSRWLockExclusive(&g_paramLock);
+        if (!c4Patched) {
+            if (::GetTickCount64() - c4Start >= 5000 && lastC4Failure != diag.reason) {
+                lastC4Failure = diag.reason;
+                log << "[SafeTryPatchC4] reason=" << diag.reason << " c4Count=" << diag.count
+                    << " stCount=" << diag.stCount << " ptrCount=" << diag.ptrCount
+                    << " retrying=1" << std::endl;
+            }
+            return;
+        }
+        lastC4Failure = nullptr;
+        if (recovering) log << "[Window] recovered hwnd=" << hwnd << " ParamMgr resumed" << std::endl;
+        if (needC4Patch) log << "Patched C4/SkillText tables ("
             << (g_cfg.shihogiriEnabled ? "0x4743 " : "")
             << (g_cfg.dragonFlashEnabled ? "0xD701[new] " : "")
             << (g_cfg.godaiRintenEnabled ? "0xD702[new] " : "")
             << (g_cfg.ashinaIchimonjiEnabled ? "0xD703[new] " : "")
             << (g_cfg.purpleThunderEnabled ? "0xD704[new] " : "")
             << (g_cfg.sawagiriDashEnabled ? "0xD705[new]" : "") << ")" << std::endl;
+    };
+    while (!c4Patched && !g_stopFlag.load() && ::GetTickCount64() - c4Start < 5000) {
+        watchParamTables();
+        const uint64_t elapsed = ::GetTickCount64() - c4Start;
+        if (!c4Patched && elapsed < 5000)
+            ::Sleep(std::min<DWORD>(kPollMs, static_cast<DWORD>(5000 - elapsed)));
     }
+    if (g_stopFlag.load()) return 0;
 
     bool tmgHookInstalled = false;
     bool g1aHookInstalled = false;
@@ -2665,6 +2951,7 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
             tmgHookInstalled = true;
             log << "Installed TMG_PACK GetClip hook for cross-bundle timelines" << std::endl;
         } else {
+            if (g_GlobalResMgrPtrAddr) LogHookFailure(log, "TmgGetClip", targets.fn_TmgGetClip, kAobTmgGetClip);
             log << "Warning: TMG_PACK GetClip hook unavailable" << std::endl;
         }
         if (tmgHookInstalled && targets.fn_LookupG1AInBank &&
@@ -2674,12 +2961,13 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
             log << "Installed LookupG1AInBank hook for cross-bundle animations (Godai / Kunimatsu)"
                 << std::endl;
         } else {
+            if (tmgHookInstalled) LogHookFailure(log, "LookupG1AInBank", targets.fn_LookupG1AInBank, kAobLookupG1AInBank);
             log << "Warning: LookupG1AInBank hook unavailable; cross-bundle skills will stay inactive"
                 << std::endl;
         }
     }
 
-    if (g_cfg.purpleThunderEnabled) {
+    if (g_cfg.purpleThunderEnabled || g_cfg.godaiRintenEnabled) {
         if (targets.fn_AcquireBundle && targets.fn_ReleaseBundle && targets.fn_GetLoadCtx) {
             g_fnAcquireBundle.store(
                 reinterpret_cast<AcquireBundleFn>(targets.fn_AcquireBundle),
@@ -2690,10 +2978,10 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
             g_fnGetLoadCtx.store(
                 reinterpret_cast<GetLoadCtxFn>(targets.fn_GetLoadCtx),
                 std::memory_order_release);
-            log << "Resolved Kunimatsu on-demand bundle loader (AcquireBundle/ReleaseBundle/GetLoadCtx)"
+            log << "Resolved on-demand bundle loader (AcquireBundle/ReleaseBundle/GetLoadCtx)"
                 << std::endl;
         } else {
-            log << "Warning: Kunimatsu on-demand bundle loader AOBs unavailable; Purple Thunder requires resident Kunimatsu bundle"
+            log << "Warning: on-demand loader unavailable, cross-bundle skills require resident bundles"
                 << std::endl;
         }
     }
@@ -2712,6 +3000,7 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
                 << ComputeDragonFlashSlashArcScale(g_cfg) << "x, dragonFlashExtraVfx="
                 << g_cfg.dragonFlashExtraVfxPerWave << "/wave)" << std::endl;
         } else {
+            LogHookFailure(log, "MasterSpawnEffect", targets.fn_MasterSpawnEffect, kAobMasterSpawnEffect);
             log << "Warning: MasterSpawnEffect VFX hook unavailable; hitbox and timing patches remain active"
                 << std::endl;
         }
@@ -2734,7 +3023,7 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
 
     const bool needDragonFlashTeleport = g_cfg.dragonFlashEnabled && g_cfg.dragonFlashTeleportOnHit;
     const bool needQueueHit = needDragonFlashTeleport || g_cfg.sawagiriDashEnabled;
-    const bool needOnActionChange = needDragonFlashTeleport || g_cfg.purpleThunderEnabled;
+    const bool needOnActionChange = needDragonFlashTeleport || g_cfg.purpleThunderEnabled || g_cfg.godaiRintenEnabled;
     bool onActionInstalled = false;
     if (needOnActionChange) {
         if (targets.fn_OnActionChange) {
@@ -2742,13 +3031,14 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
                 &g_onActionChange, targets.fn_OnActionChange,
                 reinterpret_cast<void*>(&hk_OnActionChange),
                 kOnActionChangePrologue, sizeof(kOnActionChangePrologue));
+            if (!onActionInstalled) LogHookFailure(log, "OnActionChange", targets.fn_OnActionChange, kAobOnActionChange);
         }
-        if (g_cfg.purpleThunderEnabled) {
+        if (g_cfg.purpleThunderEnabled || g_cfg.godaiRintenEnabled) {
             if (onActionInstalled) {
-                log << "Installed OnActionChange hook for game-thread Kunimatsu bundle acquisition"
+                log << "Installed OnActionChange hook for game-thread bundle acquisition"
                     << std::endl;
             } else {
-                log << "Warning: OnActionChange hook unavailable; Kunimatsu bundle will not auto-acquire"
+                log << "Warning: OnActionChange hook unavailable; bundles will not auto-acquire"
                     << std::endl;
             }
         }
@@ -2760,6 +3050,7 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
                 &g_queueHit, targets.fn_QueueHit,
                 reinterpret_cast<void*>(&hk_QueueHit),
                 kQueueHitPrologue, sizeof(kQueueHitPrologue));
+            if (!queueHitInstalled) LogHookFailure(log, "QueueHit", targets.fn_QueueHit, kAobQueueHit);
         }
         if (needDragonFlashTeleport) {
             if (onActionInstalled && queueHitInstalled && targets.fn_ActorTeleportPos) {
@@ -2791,33 +3082,45 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
         }
     }
 
-    HHOOK wndHook = nullptr;
-    uint32_t loggedKuniAcquireState = 0u;
+    const uint8_t* lastF0 = nullptr;
+    uint64_t unresolvedSince = 0;
+    bool loggedUnresolved = false;
+    uint32_t loggedKuniAcquireState = 0, loggedDualSwAcquireState = 0;
+    const auto logAcquisition = [&](const BundleAcquireState& state, uint64_t key, uint32_t& last) {
+        const uint32_t status = state.logState.load(std::memory_order_acquire);
+        if (status == last) return;
+        last = status;
+        log << "[AcquireBundle] key=0x" << std::hex << key << std::dec
+            << " state=" << (status == 1 ? "resident" : status == 2 ? "requested" : "retry")
+            << " attempts=" << state.attempts.load() << " ptr=" << state.bundlePtr.load() << std::endl;
+    };
     while (!g_stopFlag.load(std::memory_order_acquire) &&
            !g_shuttingDown.load(std::memory_order_acquire)) {
-        HWND curHwnd = g_gameHwnd.load(std::memory_order_acquire);
-        if (!curHwnd) {
-            curHwnd = FindMainGameWindow();
-            if (curHwnd) {
-                g_gameHwnd.store(curHwnd, std::memory_order_release);
-                const DWORD mainTid = ::GetWindowThreadProcessId(curHwnd, nullptr);
-                if (mainTid) {
-                    wndHook = ::SetWindowsHookExW(WH_CALLWNDPROC, &GameWindowCallWndProc, nullptr, mainTid);
-                    if (!wndHook && g_SelfModule) {
-                        wndHook = ::SetWindowsHookExW(WH_CALLWNDPROC, &GameWindowCallWndProc, g_SelfModule, mainTid);
-                    }
-                    if (wndHook) {
-                        log << "Installed main-window WM_DESTROY guard for clean ParamMgr teardown"
-                            << std::endl;
-                    }
-                }
-            }
-        } else if (!::IsWindow(curHwnd)) {
-            SafeRestoreOriginalParamTables();
-            break;
-        }
+        watchParamTables();
         if (g_shuttingDown.load(std::memory_order_acquire)) break;
 
+        KatanaTableDiag kat{};
+        const bool resolved = SafeGetKatanaTable(kat);
+        if (resolved || !kat.hasPlayer) {
+            unresolvedSince = 0;
+            loggedUnresolved = false;
+        } else if (!unresolvedSince) {
+            unresolvedSince = ::GetTickCount64();
+        } else if (!loggedUnresolved && ::GetTickCount64() - unresolvedSince >= 5000) {
+            loggedUnresolved = true;
+            log << "[KatanaTable] unresolved subComp+0x1F0 firstId=0x" << std::hex
+                << kat.firstId << std::dec << " count=" << kat.primaryCount
+                << " GlobalResMgr.katVal=" << static_cast<const void*>(kat.katVal) << std::endl;
+        }
+        if (resolved && lastF0 != kat.f0Start) {
+            log << "[KatanaTable] source=";
+            if (kat.slotOffset) log << "subComp+0x" << std::hex << kat.slotOffset << std::dec;
+            else log << "GlobalResMgr";
+            log << " f0Start=" << static_cast<void*>(kat.f0Start) << " f0Count=" << kat.f0Count << std::endl;
+        }
+        lastF0 = kat.f0Start;
+        logAcquisition(g_KuniAcq, kResKeyKunimatsu, loggedKuniAcquireState);
+        logAcquisition(g_DualSwAcq, kResKeyDualSwords, loggedDualSwAcquireState);
         if (g_cfg.godaiRintenEnabled && g1aHookInstalled && tmgHookInstalled) {
             bool assetsChanged = false;
             if (SafeRefreshDualSwGodaiAssets(&assetsChanged) && assetsChanged) {
@@ -2827,24 +3130,6 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
             }
         }
         if (g_cfg.purpleThunderEnabled && g1aHookInstalled && tmgHookInstalled) {
-            const uint32_t acqState = g_KuniAcquireLogState.load(std::memory_order_acquire);
-            if (acqState != 0u && acqState != loggedKuniAcquireState) {
-                loggedKuniAcquireState = acqState;
-                if (acqState == 1u) {
-                    log << "Kunimatsu bundle 0x" << std::hex << std::uppercase << kResKeyKunimatsu
-                        << std::dec << " already resident in GlobalResMgr" << std::endl;
-                } else if (acqState == 2u) {
-                    log << "Requested Kunimatsu bundle 0x" << std::hex << std::uppercase
-                        << kResKeyKunimatsu << " via AcquireBundle -> 0x"
-                        << reinterpret_cast<uintptr_t>(
-                               g_KuniAcquiredBundlePtr.load(std::memory_order_acquire))
-                        << std::dec << std::endl;
-                } else if (acqState == 3u) {
-                    log << "Warning: AcquireBundle(0x" << std::hex << std::uppercase
-                        << kResKeyKunimatsu << std::dec << ") returned nullptr after retries"
-                        << std::endl;
-                }
-            }
             bool kuniChanged = false;
             if (SafeRefreshKunimatsuAssets(&kuniChanged) && kuniChanged) {
                 log << "Resolved genuine Kunimatsu assets in GlobalResMgr (key=0x"
@@ -2855,7 +3140,7 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
             }
         }
         unsigned applied = 0;
-        if (SafeTryPatchActiveKatanaMoveset(&applied)) {
+        if (resolved && SafeTryPatchActiveKatanaMoveset(kat.f0Start, kat.f0Count, &applied, log)) {
             if (applied & kPatchedLBX) {
                 const uint32_t shihogiriRouter =
                     (g_cfg.shihogiriCommandSlot == 0x03u) ? kActionHoldXRouter : kActionLBXRouter;
@@ -2936,9 +3221,6 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
         }
         ::Sleep(kPollMs);
     }
-    if (wndHook) {
-        ::UnhookWindowsHookEx(wndHook);
-    }
     if (g_shuttingDown.load(std::memory_order_acquire)) {
         log << "Shutdown detected; restored original ParamMgr pointers and stopped worker thread"
             << std::endl;
@@ -2967,6 +3249,7 @@ BOOL WINAPI DllMain(HMODULE hMod, DWORD reason, LPVOID lpvReserved) {
     } else if (reason == DLL_PROCESS_DETACH) {
         g_stopFlag.store(true, std::memory_order_release);
         g_shuttingDown.store(true, std::memory_order_release);
+        SafeRestoreOriginalParamTables(lpvReserved != nullptr);
         if (lpvReserved != nullptr) {
             // Process is terminating: OS reclaims all pages and worker threads are stopped.
             // Never call VirtualProtect/VirtualFree under Loader Lock during process exit.

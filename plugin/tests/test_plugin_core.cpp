@@ -273,6 +273,7 @@ bool test_c4_patch() {
     const uint16_t skillKey = 0x4743;
     std::memcpy(row + 0x18, &skillKey, sizeof(skillKey));
     write_u32(row + 0x1C, 0x00000408);
+    write_u16(row + 0x20, 0x578B);
     // Both slots, all three stances, weapon type and category start at zero.
     auto nonKatana = table;
     nonKatana[rowOffset + 0xAC] = 0x01;
@@ -283,6 +284,7 @@ bool test_c4_patch() {
     outBackup.high = outBackup.mid = outBackup.low = 0xFF;
     CHECK(PatchC4ShihogiriRow(table.data(), ModConfig{}, outBackup));
     CHECK(read_u32(row + 0x1C) == 0x00100404);
+    CHECK(outBackup.prereq == 0x578B && read_u16(row + 0x20) == 0);
     CHECK(read_u32(row + 0x2C) == 0x28);
     CHECK(read_u32(row + 0x30) == 0x28);
     CHECK(row[0xBA] == 1);
@@ -299,12 +301,39 @@ bool test_c4_patch() {
     CHECK(PatchC4ShihogiriRow(table.data(), holdXCfg, outBackup));
     CHECK(read_u32(row + 0x2C) == 0x03);
     CHECK(read_u32(row + 0x30) == 0x03);
+    CHECK(RestoreC4RowBackup(outBackup));
+    CHECK(read_u16(row + 0x20) == 0x578B);
 
     const auto before = nonKatana;
     C4Backup rejected{};
     CHECK(!PatchC4ShihogiriRow(nonKatana.data(), ModConfig{}, rejected));
     CHECK(!rejected.valid);
     CHECK(nonKatana == before);
+    return true;
+}
+
+bool test_extended_param_capacity() {
+    constexpr uint32_t count = 5000;
+    std::vector<uint8_t> c4(8 + kExtendedParamCapacity * kC4RowStride);
+    std::vector<uint8_t> st(8 + kExtendedParamCapacity * kSkillTextEntrySize);
+    std::vector<uint64_t> ptrs(kExtendedParamCapacity);
+    size_t ptrCount = count;
+    write_u32(c4.data() + 4, count);
+    write_u32(st.data() + 4, count);
+    write_u16(c4.data() + 8 + (count - 1) * kC4RowStride + 0x18, kSkillKeyShihogiri);
+    write_u16(st.data() + 8 + (count - 1) * kSkillTextEntrySize, kSkillKeyShihogiri);
+    for (size_t i = 0; i < count; ++i)
+        ptrs[i] = reinterpret_cast<uint64_t>(st.data() + 8 + i * kSkillTextEntrySize);
+    for (uint16_t key : {kSkillKeyDragonFlash, kSkillKeyGodaiRinten}) {
+        CHECK(AppendCustomC4Skill(c4.data(), c4.size(), key, kSkillKeyShihogiri,
+                                  kSkillKeyZanteiBase, 0x28, true, true, true, nullptr));
+        CHECK(AppendCustomSkillTextEntry(st.data(), st.size(), ptrs.data(), &ptrCount, ptrs.size(),
+                                         key, kSkillKeyShihogiri, kSkillKeyZanteiBase, true, 0, 0, nullptr));
+    }
+    CHECK(read_u32(c4.data() + 4) == count + 2);
+    CHECK(read_u32(st.data() + 4) == count + 2 && ptrCount == count + 2);
+    C4Backup backup{};
+    CHECK(PatchC4ShihogiriRow(c4.data(), ModConfig{}, backup));
     return true;
 }
 
@@ -513,6 +542,10 @@ bool test_shihogiri_takumi_patch() {
     CHECK(read_u32(d20 + 0xDC) == kSkillKeyShihogiri);
     CHECK(!PatchShihogiriTakumiKey(d20)); // idempotent
 
+    write_u32(d20 + 0xDC, 0x40BAu);
+    CHECK(PatchShihogiriTakumiKey(d20));
+    CHECK(read_u32(d20 + 0xDC) == 0x4743u);
+
     write_u32(d20 + 0xDC, 0x1234u);
     CHECK(!PatchShihogiriTakumiKey(d20));
     CHECK(read_u32(d20 + 0xDC) == 0x1234u);
@@ -644,6 +677,7 @@ bool test_dragon_flash_and_ashina_c4() {
     auto* dfRow = table.data() + 8;
     write_u16(dfRow + 0x18, kSkillKeyZanteiHeavy);
     write_u32(dfRow + 0x1C, 0x00100404u);
+    write_u16(dfRow + 0x20, 0x1234);
     write_u32(dfRow + 0x2C, 0x23u);
     write_u32(dfRow + 0x30, 0x23u);
     dfRow[0xBC] = 1;
@@ -652,6 +686,7 @@ bool test_dragon_flash_and_ashina_c4() {
     auto* asRow = table.data() + 8 + kC4RowStride;
     write_u16(asRow + 0x18, kSkillKeyShadowMoon);
     write_u32(asRow + 0x1C, 0x00100408u);
+    write_u16(asRow + 0x20, 0x5678);
     asRow[0xBA] = 1; asRow[0xBB] = 1; asRow[0xBC] = 1;
 
     // Row 2: non-Katana row with same key (must be ignored)
@@ -673,6 +708,8 @@ bool test_dragon_flash_and_ashina_c4() {
     CHECK(asRow[0xBA] == 1 && asRow[0xBB] == 0 && asRow[0xBC] == 0);
     CHECK(asBackup.valid && asBackup.flags == 0x00100408u && asBackup.slot1 == 0);
     CHECK(read_u32(otherRow + 0x2C) == 0);
+    CHECK(RestoreC4RowBackup(dfBackup) && read_u16(dfRow + 0x20) == 0x1234);
+    CHECK(RestoreC4RowBackup(asBackup) && read_u16(asRow + 0x20) == 0x5678);
     return true;
 }
 
@@ -1941,6 +1978,7 @@ int main() {
         {"test_ini_parser", test_ini_parser},
         {"test_aob_and_rip", test_aob_and_rip},
         {"test_c4_patch", test_c4_patch},
+        {"test_extended_param_capacity", test_extended_param_capacity},
         {"test_lbx_router_patch", test_lbx_router_patch},
         {"test_tsubame_giant_thrust_patch", test_tsubame_giant_thrust_patch},
         {"test_trampoline_hook14_live", test_trampoline_hook14_live},

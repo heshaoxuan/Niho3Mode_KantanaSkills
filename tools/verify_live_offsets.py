@@ -84,8 +84,8 @@ AOBS = {
     ),
     "ActorSyncRot": (
         "40 53 48 83 EC 20 48 8B 99 B0 03 00 00 33 C0 48 85 DB 74 2F "
-        "48 8B 4B 50 48 85 C9 74 26 89 81 A4 15 00 00 89 81 E8 1A 00 00 "
-        "89 81 F8 1A 00 00 C6"
+        "48 8B 4B 50 48 85 C9 74 26 89 81 A4 15 00 00 89 81 ?? 1A 00 00 "
+        "89 81 ?? 1A 00 00 C6"
     ),
     "WorldRaycast": (
         "48 83 EC 48 48 8B 84 24 80 00 00 00 48 89 44 24 38 "
@@ -623,7 +623,7 @@ def verify(mem, base):
     passed &= check("0x638C (Hold Y router, Slot 0x03)", transitions, mem, table, 0x638C, 4, 64)
     passed &= check("0x638F (Quick+LB+X router, Slot 0x23)", transitions, mem, table, 0x638F, 1, 64)
     passed &= check("0x630F (燕返　贰)", transitions, mem, table, 0x630F, 1, 254)
-    passed &= check("0x6339 (四方斩 Takumi key)", check_d20_skill_key, mem, table, 0x6339, (0x578B, 0x4743))
+    passed &= check("0x6339 (四方斩 Takumi key)", check_d20_skill_key, mem, table, 0x6339, (0x578B, 0x40BA, 0x4743))
     passed &= check("0x6404 (夜叉一文字 连)", check_d20_skill_key, mem, table, 0x6404, (0x058E,))
     passed &= check("0x6402 (天风 speed/wave)", check_tenpu_action, mem, table)
     passed &= check("0x638B (Sheathe router)", check_sheathe_router, mem, table)

@@ -4,6 +4,24 @@ All notable changes to **Nioh 3 Katana Custom Skills Mod** will be documented in
 
 ---
 
+## [v1.1.0] - 2026-12-29
+
+### ⚔️ 武技与版本兼容性 / Skills & Compatibility
+- 武士风格太刀现支持主武器槽（槽位 1）和副武器槽（槽位 2），修复切到副武器后自定义武技不生效的问题。
+- 适配《仁王 3》Ver. 3.01.01，修复四方斩动作 `0x6339` 涉及 `0x40BA` 的琢技（Takumi）加成问题，并为 `ActorSyncRot` 采用跨版本 AOB 特征码。
+- 四方斩（Shihogiri）自动解锁时同步解除 `row+0x20` 的前置武技限制。
+- 五大轮转按需加载双刀资源包，紫雷总卷按需加载德川国松资源包。切换地图后自动重新获取所需资源。
+- 修复按 `Alt+Enter` 切换全屏或游戏重建窗口后武技失效的问题。
+
+### 🧩 插件与诊断 / Plugin & Diagnostics
+- 根据 `PatchStatus` 仅启用补丁已生效的武技路由，将参数缓冲区容量扩大至 5120 条。
+- 在 `plugins\KatanaCustomSkills.log` 中新增结构化诊断日志，便于排查武技未生效的问题。
+
+### 📖 操作说明 / Controls
+- 修正配置器、INI 和使用说明中的按键提示。经典手柄方案（Type B/E）的「组合操作武技 1 / 2」对应 `LB+X` / `LB+Y`。方案 A（Control Type A）和键鼠（KBM）玩家请按游戏内「自定义武技」对应槽位旁显示的按键操作，注意区分「组合操作武技」与「长按重攻击」。
+
+---
+
 ## [v1.0.1] - 文档与使用前安全注意事项完善 (Documentation & Safety Guide Update)
 
 ### 📖 文档更新 / Documentation
