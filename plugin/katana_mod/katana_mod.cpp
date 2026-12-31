@@ -18,6 +18,8 @@ std::atomic<bool> g_stopFlag{false};
 std::atomic<bool> g_shuttingDown{false};
 SRWLOCK g_paramLock = SRWLOCK_INIT;
 bool g_paramTablesPaused = false; // Protected with the backups by g_paramLock.
+std::atomic<bool> g_windowPaused{false};
+std::atomic<bool> g_logWindowPaused{false};
 std::atomic<HHOOK> g_wndHook{nullptr};
 std::atomic<HWND> g_retiringHwnd{nullptr};
 std::atomic<HWND> g_gameHwnd{nullptr};
@@ -561,6 +563,7 @@ static Fn Original(const SkillHook& slot) {
 
 static void* __fastcall hk_LookupG1AInBank(const void* bank, uint32_t g1aHash) {
     if (!g_shuttingDown.load(std::memory_order_acquire) &&
+        !g_windowPaused.load(std::memory_order_acquire) &&
         bank == g_KatanaG1ABank.load(std::memory_order_acquire)) {
         const uint32_t godaiHash = g_GodaiG1aHash.load(std::memory_order_acquire);
         if (godaiHash && g1aHash == godaiHash) {
@@ -578,6 +581,7 @@ static void* __fastcall hk_LookupG1AInBank(const void* bank, uint32_t g1aHash) {
 
 static void* __fastcall hk_TmgGetClip(void* tmgHolder, uint32_t animId) {
     if (!g_shuttingDown.load(std::memory_order_acquire) &&
+        !g_windowPaused.load(std::memory_order_acquire) &&
         tmgHolder == g_KatanaTmgHolder.load(std::memory_order_acquire)) {
         if (animId == kAnimKuniPurpleThunder &&
             g_KuniAssetsReady.load(std::memory_order_acquire)) {
@@ -640,6 +644,7 @@ static bool SafeIsOwnedByLocalPlayer(const void* obj, const uint8_t* lp) {
 
 static void SafeRecordDragonFlashHit(const void* dmgCtx, void* defenderActor) {
     if (g_shuttingDown.load(std::memory_order_acquire) ||
+        g_windowPaused.load(std::memory_order_acquire) ||
         !g_cfg.dragonFlashEnabled || !g_cfg.dragonFlashTeleportOnHit ||
         !g_ActorMgrPtrAddr || !dmgCtx || !defenderActor) return;
     __try {
@@ -671,6 +676,7 @@ static void SafeRecordDragonFlashHit(const void* dmgCtx, void* defenderActor) {
 
 static bool SafeShouldBlockSawagiriProbe(const void* dmgCtx, void* defenderActor) {
     if (g_shuttingDown.load(std::memory_order_acquire) ||
+        g_windowPaused.load(std::memory_order_acquire) ||
         !g_cfg.sawagiriDashEnabled ||
         !g_ActorMgrPtrAddr || !dmgCtx || !defenderActor) {
         return false;
@@ -742,6 +748,7 @@ static bool WorldRaycastProbe(void* userCtx,
 
 static void SafeHandleDragonFlashTransition(void* comp, const void* newF0, const void* oldF0) {
     if (g_shuttingDown.load(std::memory_order_acquire) ||
+        g_windowPaused.load(std::memory_order_acquire) ||
         !g_cfg.dragonFlashEnabled || !g_cfg.dragonFlashTeleportOnHit ||
         !g_ActorMgrPtrAddr || !comp) return;
     __try {
@@ -830,9 +837,9 @@ static void SafeHandleDragonFlashTransition(void* comp, const void* newF0, const
 
 static void SafeTryAcquireBundleOnGameThread(BundleAcquireState& state, uint64_t resKey,
                                              const std::atomic<bool>& assetsReady) {
-    if (assetsReady.load(std::memory_order_acquire)) return;
-    if (g_shuttingDown.load(std::memory_order_acquire) || !g_GlobalResMgrPtrAddr || !g_ActorMgrPtrAddr)
-        return;
+    if (g_shuttingDown.load(std::memory_order_acquire) ||
+        g_windowPaused.load(std::memory_order_acquire) ||
+        assetsReady.load(std::memory_order_acquire) || !g_GlobalResMgrPtrAddr || !g_ActorMgrPtrAddr) return;
     const auto acquireFn = g_fnAcquireBundle.load(std::memory_order_acquire);
     const auto getLoadCtxFn = g_fnGetLoadCtx.load(std::memory_order_acquire);
     if (!acquireFn || !getLoadCtxFn) return;
@@ -890,7 +897,8 @@ struct ActiveVfxContext {
 
 static void SafeGetActiveVfxContext(const void* ownerActor, uint32_t effectId,
                                     ActiveVfxContext* outCtx) {
-    if (g_shuttingDown.load(std::memory_order_acquire) || !outCtx || !g_ActorMgrPtrAddr) return;
+    if (g_shuttingDown.load(std::memory_order_acquire) ||
+        g_windowPaused.load(std::memory_order_acquire) || !outCtx || !g_ActorMgrPtrAddr) return;
     __try {
         const auto* actorMgr = *reinterpret_cast<uint8_t* const*>(g_ActorMgrPtrAddr);
         if (!actorMgr) return;
@@ -1093,7 +1101,32 @@ static bool SafeInstallGetLocalizedTextHook(void* fnGetLocalizedText) {
     }
 }
 
-static void ClearGodaiAssetsState() {
+// Call under SEH after validating a nonempty table. Probe each x64 page and
+// the last byte of the final row, even if the action search stops early.
+static void ProbeF0TablePages(const volatile uint8_t* f0Start, uint16_t f0Count) {
+    constexpr size_t kPageSize = 4096;
+    const size_t length = static_cast<size_t>(f0Count) * kF0RowStride;
+    for (size_t i = 0; i < length; i += kPageSize) (void)f0Start[i];
+    (void)f0Start[length - 1];
+}
+
+struct AssetRefreshDiag {
+    const uint8_t* bundle = nullptr;
+    const char* reason = nullptr;
+    bool changed = false;
+};
+
+static void LogAssetFailure(std::ostream& log, const char* name, const AssetRefreshDiag& diag,
+                            const char*& last) {
+    const char* reason = diag.bundle ? diag.reason : nullptr;
+    if (reason && (!last || std::strcmp(reason, last) != 0))
+        log << "[" << name << "] reason=" << reason << std::endl;
+    last = reason;
+}
+
+// Keep atomic cleanup out of the SEH landing pads. MSVC /O2 can otherwise
+// direct an access violation past the inlined cleanup and its failure return.
+static __declspec(noinline) bool FailGodaiAssets(AssetRefreshDiag& diag, const char* reason) {
     g_GodaiAssetsReady.store(false, std::memory_order_release);
     g_GodaiPatchedDualSwMs.store(nullptr, std::memory_order_release);
     g_GodaiAnimId.store(0u, std::memory_order_release);
@@ -1101,36 +1134,42 @@ static void ClearGodaiAssetsState() {
     g_DualSwG1ABank.store(nullptr, std::memory_order_release);
     g_DualSwTmgHolder.store(nullptr, std::memory_order_release);
     g_DualSwMoveset.store(nullptr, std::memory_order_release);
+    diag.reason = reason;
+    return false;
 }
 
-static bool SafeRefreshDualSwGodaiAssets(bool* outChanged) {
-    if (outChanged) *outChanged = false;
+static bool SafeRefreshDualSwGodaiAssets(AssetRefreshDiag& diag) {
     if (!g_GlobalResMgrPtrAddr) return false;
     __try {
         const void* grm = *reinterpret_cast<const void* const*>(g_GlobalResMgrPtrAddr);
         const bool owned = g_DualSwAcq.acquiredByUs.load(std::memory_order_acquire);
         const uint8_t* dsVal = FindGlobalResBundle(grm, kResKeyDualSwords);
-        if (!dsVal && owned) g_DualSwAcq.acquiredByUs.store(false, std::memory_order_release);
-        if (!dsVal || !g_KatanaG1ABank.load(std::memory_order_acquire) ||
+        diag.bundle = dsVal;
+        if (!dsVal) {
+            if (owned) g_DualSwAcq.acquiredByUs.store(false, std::memory_order_release);
+            return FailGodaiAssets(diag, nullptr);
+        }
+        if (!g_KatanaG1ABank.load(std::memory_order_acquire) ||
             !g_KatanaTmgHolder.load(std::memory_order_acquire)) {
-            ClearGodaiAssetsState();
-            return false;
+            return FailGodaiAssets(diag, "MissingKatanaAssets");
         }
 
         const auto* dsObj10 = detail::ReadField<const uint8_t*>(dsVal + 0x10);
         const auto* dsObj18 = detail::ReadField<const uint8_t*>(dsVal + 0x18);
-        if (!dsObj10 || !dsObj18) {
-            ClearGodaiAssetsState();
-            return false;
-        }
+        if (!dsObj10 || !dsObj18) return FailGodaiAssets(diag, "MissingBundleObjects");
 
         void* dsTmg = detail::ReadField<void*>(dsObj10 + 0x468);
         auto* dsMs = detail::ReadField<uint8_t*>(dsObj18 + 0x468);
         const void* dsG1A = detail::ReadField<const void*>(dsVal + 0x2F8);
-        if (!dsTmg || !dsMs || !dsG1A) {
-            ClearGodaiAssetsState();
-            return false;
-        }
+        if (!dsTmg) return FailGodaiAssets(diag, "MissingTmg");
+        if (!dsMs) return FailGodaiAssets(diag, "MissingMoveset");
+        if (!dsG1A) return FailGodaiAssets(diag, "MissingG1ABank");
+
+        uint8_t* f0Start = nullptr;
+        uint16_t f0Count = 0;
+        if (!ValidateMovesetF0Table(dsMs, 100, 2048, &f0Start, &f0Count))
+            return FailGodaiAssets(diag, "InvalidF0Table");
+        ProbeF0TablePages(f0Start, f0Count);
 
         if (g_GodaiAssetsReady.load(std::memory_order_acquire) &&
             g_DualSwG1ABank.load(std::memory_order_acquire) == dsG1A &&
@@ -1139,38 +1178,22 @@ static bool SafeRefreshDualSwGodaiAssets(bool* outChanged) {
             return true;
         }
 
-        const uint64_t f0Start = detail::ReadField<uint64_t>(dsMs + 0x88);
-        const uint64_t f0End = detail::ReadField<uint64_t>(dsMs + 0x90);
-        const uint16_t f0Count = detail::ReadField<uint16_t>(dsMs + 0x98);
-        if (!f0Start || f0Count < 100 || f0Count > 2048 || f0End < f0Start ||
-            f0End - f0Start < static_cast<uint64_t>(f0Count) * kF0RowStride) {
-            ClearGodaiAssetsState();
-            return false;
-        }
-
         const uint8_t* ds63F6 = nullptr;
         for (uint16_t i = 0; i < f0Count; ++i) {
-            const auto* row = reinterpret_cast<const uint8_t*>(f0Start) + i * kF0RowStride;
+            const auto* row = f0Start + i * kF0RowStride;
             if (detail::ReadField<uint32_t>(row) == kActionDualSwGodai) {
                 ds63F6 = row;
                 break;
             }
         }
-        if (!ds63F6) {
-            ClearGodaiAssetsState();
-            return false;
-        }
+        if (!ds63F6) return FailGodaiAssets(diag, "MissingAction63F6");
         const auto* dsD20 = detail::ReadField<const uint8_t*>(ds63F6 + 0x20);
-        if (!dsD20) {
-            ClearGodaiAssetsState();
-            return false;
-        }
+        if (!dsD20) return FailGodaiAssets(diag, "MissingD20");
         const uint32_t animId = detail::ReadField<uint32_t>(dsD20 + 0x20);
         const uint32_t g1aHash = detail::ReadField<uint32_t>(dsD20 + 0xF0);
-        if (!animId || !g1aHash || !LookupG1AInBankPure(dsG1A, g1aHash)) {
-            ClearGodaiAssetsState();
-            return false;
-        }
+        if (!animId) return FailGodaiAssets(diag, "MissingAnimId");
+        if (!g1aHash) return FailGodaiAssets(diag, "MissingG1AHash");
+        if (!LookupG1AInBankPure(dsG1A, g1aHash)) return FailGodaiAssets(diag, "G1ALookupFailed");
 
         g_DualSwG1ABank.store(dsG1A, std::memory_order_release);
         g_DualSwTmgHolder.store(dsTmg, std::memory_order_release);
@@ -1178,52 +1201,57 @@ static bool SafeRefreshDualSwGodaiAssets(bool* outChanged) {
         g_GodaiAnimId.store(animId, std::memory_order_release);
         g_GodaiG1aHash.store(g1aHash, std::memory_order_release);
         g_GodaiAssetsReady.store(true, std::memory_order_release);
-        if (outChanged) *outChanged = true;
+        diag.changed = true;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        ClearGodaiAssetsState();
-        return false;
+        return FailGodaiAssets(diag, "Exception");
     }
 }
 
-static void ClearKunimatsuAssetsState() {
+static __declspec(noinline) bool FailKunimatsuAssets(AssetRefreshDiag& diag, const char* reason) {
     g_KuniAssetsReady.store(false, std::memory_order_release);
     g_KuniPatchedMs.store(nullptr, std::memory_order_release);
     g_KuniG1aHash.store(0u, std::memory_order_release);
     g_KuniG1ABank.store(nullptr, std::memory_order_release);
     g_KuniTmgHolder.store(nullptr, std::memory_order_release);
     g_KuniMoveset.store(nullptr, std::memory_order_release);
+    diag.reason = reason;
+    return false;
 }
 
-static bool SafeRefreshKunimatsuAssets(bool* outChanged) {
-    if (outChanged) *outChanged = false;
+static bool SafeRefreshKunimatsuAssets(AssetRefreshDiag& diag) {
     if (!g_GlobalResMgrPtrAddr) return false;
     __try {
         const void* grm = *reinterpret_cast<const void* const*>(g_GlobalResMgrPtrAddr);
         const bool owned = g_KuniAcq.acquiredByUs.load(std::memory_order_acquire);
         const uint8_t* kuniBundle = FindGlobalResBundle(grm, kResKeyKunimatsu);
-        if (!kuniBundle && owned) g_KuniAcq.acquiredByUs.store(false, std::memory_order_release);
-        if (!kuniBundle || kuniBundle[0x2C8] == 0 ||
-            !g_KatanaG1ABank.load(std::memory_order_acquire) ||
+        diag.bundle = kuniBundle;
+        if (!kuniBundle) {
+            if (owned) g_KuniAcq.acquiredByUs.store(false, std::memory_order_release);
+            return FailKunimatsuAssets(diag, nullptr);
+        }
+        if (!kuniBundle[0x2C8]) return FailKunimatsuAssets(diag, "BundleNotReady");
+        if (!g_KatanaG1ABank.load(std::memory_order_acquire) ||
             !g_KatanaTmgHolder.load(std::memory_order_acquire)) {
-            ClearKunimatsuAssetsState();
-            return false;
+            return FailKunimatsuAssets(diag, "MissingKatanaAssets");
         }
 
         const auto* kuniTmgObj = detail::ReadField<const uint8_t*>(kuniBundle + 0x580);
         const auto* kuniMsObj = detail::ReadField<const uint8_t*>(kuniBundle + 0x588);
         const void* kuniG1A = detail::ReadField<const void*>(kuniBundle + 0x598);
-        if (!kuniTmgObj || !kuniMsObj || !kuniG1A) {
-            ClearKunimatsuAssetsState();
-            return false;
-        }
+        if (!kuniTmgObj || !kuniMsObj) return FailKunimatsuAssets(diag, "MissingBundleObjects");
+        if (!kuniG1A) return FailKunimatsuAssets(diag, "MissingG1ABank");
 
         void* kuniTmg = detail::ReadField<void*>(kuniTmgObj + 0x468);
         auto* kuniMs = detail::ReadField<uint8_t*>(kuniMsObj + 0x468);
-        if (!kuniTmg || !kuniMs) {
-            ClearKunimatsuAssetsState();
-            return false;
-        }
+        if (!kuniTmg) return FailKunimatsuAssets(diag, "MissingTmg");
+        if (!kuniMs) return FailKunimatsuAssets(diag, "MissingMoveset");
+
+        uint8_t* f0Start = nullptr;
+        uint16_t f0Count = 0;
+        if (!ValidateMovesetF0Table(kuniMs, 50, 2048, &f0Start, &f0Count))
+            return FailKunimatsuAssets(diag, "InvalidF0Table");
+        ProbeF0TablePages(f0Start, f0Count);
 
         if (g_KuniAssetsReady.load(std::memory_order_acquire) &&
             g_KuniG1ABank.load(std::memory_order_acquire) == kuniG1A &&
@@ -1232,49 +1260,59 @@ static bool SafeRefreshKunimatsuAssets(bool* outChanged) {
             return true;
         }
 
-        const uint64_t f0Start = detail::ReadField<uint64_t>(kuniMs + 0x88);
-        const uint64_t f0End = detail::ReadField<uint64_t>(kuniMs + 0x90);
-        const uint16_t f0Count = detail::ReadField<uint16_t>(kuniMs + 0x98);
-        if (!f0Start || f0Count < 50 || f0Count > 2048 || f0End < f0Start ||
-            f0End - f0Start < static_cast<uint64_t>(f0Count) * kF0RowStride) {
-            ClearKunimatsuAssetsState();
-            return false;
-        }
-
         const uint8_t* kuni4E81 = nullptr;
         for (uint16_t i = 0; i < f0Count; ++i) {
-            const auto* row = reinterpret_cast<const uint8_t*>(f0Start) + i * kF0RowStride;
+            const auto* row = f0Start + i * kF0RowStride;
             if (detail::ReadField<uint32_t>(row) == kActionKuniPurpleThunder) {
                 kuni4E81 = row;
                 break;
             }
         }
-        if (!kuni4E81) {
-            ClearKunimatsuAssetsState();
-            return false;
-        }
+        if (!kuni4E81) return FailKunimatsuAssets(diag, "MissingAction4E81");
         const auto* kuniD20 = detail::ReadField<const uint8_t*>(kuni4E81 + 0x20);
-        if (!kuniD20) {
-            ClearKunimatsuAssetsState();
-            return false;
-        }
+        if (!kuniD20) return FailKunimatsuAssets(diag, "MissingD20");
         const uint32_t g1aHash = detail::ReadField<uint32_t>(kuniD20 + 0xF0);
-        if (!g1aHash || !LookupG1AInBankPure(kuniG1A, g1aHash)) {
-            ClearKunimatsuAssetsState();
-            return false;
-        }
+        if (!g1aHash) return FailKunimatsuAssets(diag, "MissingG1AHash");
+        if (!LookupG1AInBankPure(kuniG1A, g1aHash)) return FailKunimatsuAssets(diag, "G1ALookupFailed");
 
         g_KuniG1ABank.store(kuniG1A, std::memory_order_release);
         g_KuniTmgHolder.store(kuniTmg, std::memory_order_release);
         g_KuniMoveset.store(kuniMs, std::memory_order_release);
         g_KuniG1aHash.store(g1aHash, std::memory_order_release);
         g_KuniAssetsReady.store(true, std::memory_order_release);
-        if (outChanged) *outChanged = true;
+        diag.changed = true;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        ClearKunimatsuAssetsState();
-        return false;
+        return FailKunimatsuAssets(diag, "Exception");
     }
+}
+
+// Also called during process termination, when the worker may still own g_paramLock.
+static void ClearAllCachedAssetsState() {
+    g_KuniAssetsReady.store(false, std::memory_order_release);
+    g_KuniPatchedMs.store(nullptr, std::memory_order_release);
+    g_KuniG1aHash.store(0u, std::memory_order_release);
+    g_KuniG1ABank.store(nullptr, std::memory_order_release);
+    g_KuniTmgHolder.store(nullptr, std::memory_order_release);
+    g_KuniMoveset.store(nullptr, std::memory_order_release);
+    g_GodaiAssetsReady.store(false, std::memory_order_release);
+    g_GodaiPatchedDualSwMs.store(nullptr, std::memory_order_release);
+    g_GodaiAnimId.store(0u, std::memory_order_release);
+    g_GodaiG1aHash.store(0u, std::memory_order_release);
+    g_DualSwG1ABank.store(nullptr, std::memory_order_release);
+    g_DualSwTmgHolder.store(nullptr, std::memory_order_release);
+    g_DualSwMoveset.store(nullptr, std::memory_order_release);
+    g_KatanaG1ABank.store(nullptr, std::memory_order_release);
+    g_KatanaTmgHolder.store(nullptr, std::memory_order_release);
+    g_dragonFlashHitTarget.store(nullptr, std::memory_order_release);
+    g_dragonFlashHitTick.store(0u, std::memory_order_release);
+}
+
+static void ResetBundleAcquireState(BundleAcquireState& state) {
+    state.attempts.store(0u, std::memory_order_release);
+    state.lastTick.store(0u, std::memory_order_release);
+    state.bundlePtr.store(nullptr, std::memory_order_release);
+    state.logState.store(0u, std::memory_order_release);
 }
 
 static void SafeRestoreParamTables() {
@@ -1294,6 +1332,9 @@ static void SafeRestoreParamTablesTemporarily(HWND hwnd) {
     const bool restore = hwnd == g_gameHwnd.load();
     if (restore) {
         g_paramTablesPaused = true;
+        g_windowPaused.store(true, std::memory_order_release);
+        g_logWindowPaused.store(true, std::memory_order_release);
+        ClearAllCachedAssetsState();
         g_retiringHwnd.store(hwnd);
         g_gameHwnd.store(nullptr);
         hook = g_wndHook.exchange(nullptr);
@@ -1303,7 +1344,9 @@ static void SafeRestoreParamTablesTemporarily(HWND hwnd) {
     if (!restore) return;
     if (hook) ::UnhookWindowsHookEx(hook);
     SafeReleaseBundle(g_KuniAcq, kResKeyKunimatsu);
+    ResetBundleAcquireState(g_KuniAcq);
     SafeReleaseBundle(g_DualSwAcq, kResKeyDualSwords);
+    ResetBundleAcquireState(g_DualSwAcq);
 }
 
 static void SafeReleaseBundle(BundleAcquireState& state, uint64_t resKey) {
@@ -1319,19 +1362,21 @@ static void SafeReleaseBundle(BundleAcquireState& state, uint64_t resKey) {
 }
 
 static void SafeRestoreOriginalParamTables(bool processTerminating) {
+    g_windowPaused.store(true, std::memory_order_release);
+    ClearAllCachedAssetsState();
     // A terminated worker may have owned the lock at process exit.
     if (processTerminating) {
         SafeRestoreParamTables();
         return;
     }
-    g_KuniAssetsReady.store(false, std::memory_order_release);
-    g_GodaiAssetsReady.store(false, std::memory_order_release);
     ::AcquireSRWLockExclusive(&g_paramLock);
     SafeRestoreParamTables();
     ::ReleaseSRWLockExclusive(&g_paramLock);
     if (HHOOK hook = g_wndHook.exchange(nullptr)) ::UnhookWindowsHookEx(hook);
     SafeReleaseBundle(g_KuniAcq, kResKeyKunimatsu);
+    ResetBundleAcquireState(g_KuniAcq);
     SafeReleaseBundle(g_DualSwAcq, kResKeyDualSwords);
+    ResetBundleAcquireState(g_DualSwAcq);
 }
 
 struct FindGameWndState {
@@ -1636,16 +1681,16 @@ static bool SafeTryKatanaSlot(const uint8_t* slot, uint16_t offset, KatanaTableD
     __try {
         const auto* moveset = detail::ReadField<const uint8_t*>(slot);
         if (!moveset) return false;
-        const uint64_t f0Start = detail::ReadField<uint64_t>(moveset + 0x88);
-        const uint64_t f0End = detail::ReadField<uint64_t>(moveset + 0x90);
-        const uint16_t f0Count = detail::ReadField<uint16_t>(moveset + 0x98);
+        uint8_t* f0Start = nullptr;
+        uint16_t f0Count = 0;
+        const bool valid = ValidateMovesetF0Table(moveset, 100, 2048, &f0Start, &f0Count);
         if (offset == 0x1F0) diag.primaryCount = f0Count;
-        if (!f0Start || f0End < f0Start || f0End - f0Start < sizeof(uint32_t)) return false;
-        const uint32_t firstId = *reinterpret_cast<const uint32_t*>(f0Start);
+        if (!f0Start || (!valid && offset != 0x1F0)) return false;
+        const uint32_t firstId = detail::ReadField<uint32_t>(f0Start);
         if (offset == 0x1F0) diag.firstId = firstId;
-        if (f0Count < 100 || f0Count > 2048 || firstId != kActionKatanaMin ||
-            f0End - f0Start < static_cast<uint64_t>(f0Count) * kF0RowStride) return false;
-        diag.f0Start = reinterpret_cast<uint8_t*>(f0Start);
+        if (!valid || firstId != kActionKatanaMin) return false;
+        ProbeF0TablePages(f0Start, f0Count);
+        diag.f0Start = f0Start;
         diag.f0Count = f0Count;
         diag.slotOffset = offset;
         return true;
@@ -2912,7 +2957,10 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
         }
         if (recovering && c4Patched) c4Start = ::GetTickCount64();
         c4Patched = !needC4Patch || SafeTryPatchC4(diag);
-        if (c4Patched) g_paramTablesPaused = false;
+        if (c4Patched && recovering) {
+            g_paramTablesPaused = false;
+            g_windowPaused.store(false, std::memory_order_release);
+        }
         ::ReleaseSRWLockExclusive(&g_paramLock);
         if (!c4Patched) {
             if (::GetTickCount64() - c4Start >= 5000 && lastC4Failure != diag.reason) {
@@ -3086,6 +3134,8 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     uint64_t unresolvedSince = 0;
     bool loggedUnresolved = false;
     uint32_t loggedKuniAcquireState = 0, loggedDualSwAcquireState = 0;
+    const char* lastKuniFailure = nullptr;
+    const char* lastDualSwFailure = nullptr;
     const auto logAcquisition = [&](const BundleAcquireState& state, uint64_t key, uint32_t& last) {
         const uint32_t status = state.logState.load(std::memory_order_acquire);
         if (status == last) return;
@@ -3096,8 +3146,21 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
     };
     while (!g_stopFlag.load(std::memory_order_acquire) &&
            !g_shuttingDown.load(std::memory_order_acquire)) {
+        if (g_logWindowPaused.exchange(false, std::memory_order_acq_rel)) {
+            log << "[Window] WM_DESTROY paused patches, cleared asset refs, and released acquired bundles"
+                << std::endl;
+            lastF0 = nullptr;
+            loggedKuniAcquireState = 0;
+            loggedDualSwAcquireState = 0;
+            lastKuniFailure = nullptr;
+            lastDualSwFailure = nullptr;
+        }
         watchParamTables();
         if (g_shuttingDown.load(std::memory_order_acquire)) break;
+        if (g_windowPaused.load(std::memory_order_acquire)) {
+            ::Sleep(kPollMs);
+            continue;
+        }
 
         KatanaTableDiag kat{};
         const bool resolved = SafeGetKatanaTable(kat);
@@ -3122,22 +3185,24 @@ static DWORD WINAPI ModWorkerThread(LPVOID) {
         logAcquisition(g_KuniAcq, kResKeyKunimatsu, loggedKuniAcquireState);
         logAcquisition(g_DualSwAcq, kResKeyDualSwords, loggedDualSwAcquireState);
         if (g_cfg.godaiRintenEnabled && g1aHookInstalled && tmgHookInstalled) {
-            bool assetsChanged = false;
-            if (SafeRefreshDualSwGodaiAssets(&assetsChanged) && assetsChanged) {
+            AssetRefreshDiag diag{};
+            if (SafeRefreshDualSwGodaiAssets(diag) && diag.changed) {
                 log << "Resolved Dual Swords assets in GlobalResMgr for Godai Rinten (anim=0x"
                     << std::hex << std::uppercase << g_GodaiAnimId.load()
                     << ", g1aHash=0x" << g_GodaiG1aHash.load() << std::dec << ")" << std::endl;
             }
+            LogAssetFailure(log, "DualSwAssets", diag, lastDualSwFailure);
         }
         if (g_cfg.purpleThunderEnabled && g1aHookInstalled && tmgHookInstalled) {
-            bool kuniChanged = false;
-            if (SafeRefreshKunimatsuAssets(&kuniChanged) && kuniChanged) {
+            AssetRefreshDiag diag{};
+            if (SafeRefreshKunimatsuAssets(diag) && diag.changed) {
                 log << "Resolved genuine Kunimatsu assets in GlobalResMgr (key=0x"
                     << std::hex << std::uppercase << kResKeyKunimatsu
                     << ", action=0x" << kActionKuniPurpleThunder
                     << ", clip=0x" << kKuniPurpleThunderSrcClipId
                     << ", g1aHash=0x" << g_KuniG1aHash.load() << std::dec << ")" << std::endl;
             }
+            LogAssetFailure(log, "KunimatsuAssets", diag, lastKuniFailure);
         }
         unsigned applied = 0;
         if (resolved && SafeTryPatchActiveKatanaMoveset(kat.f0Start, kat.f0Count, &applied, log)) {

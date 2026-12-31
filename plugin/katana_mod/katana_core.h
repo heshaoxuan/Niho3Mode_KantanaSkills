@@ -744,6 +744,23 @@ inline uint16_t InsertRowPtrs(const uint64_t* origPtrs, uint16_t origCnt, size_t
 
 } // namespace detail
 
+// +0x90 points to an independently allocated D20 pointer array. Only the
+// count and capacity describe the F0 extent. Probe the rows under SEH.
+inline bool ValidateMovesetF0Table(const uint8_t* moveset, uint16_t minCount, uint16_t maxCount,
+                                   uint8_t** outF0Start, uint16_t* outF0Count) {
+    if (!moveset) return false;
+    auto* f0Start = detail::ReadField<uint8_t*>(moveset + 0x88);
+    const uint64_t d20Ptrs = detail::ReadField<uint64_t>(moveset + 0x90);
+    const uint16_t f0Count = detail::ReadField<uint16_t>(moveset + 0x98);
+    const uint16_t f0Cap = detail::ReadField<uint16_t>(moveset + 0x9A);
+
+    // Preserve the observed fields for primary-slot diagnostics even on rejection.
+    if (outF0Start) *outF0Start = f0Start;
+    if (outF0Count) *outF0Count = f0Count;
+    return f0Start && d20Ptrs && f0Count >= minCount && f0Count <= maxCount &&
+           f0Cap >= f0Count && f0Cap <= maxCount;
+}
+
 inline bool PatchC4ShihogiriRow(uint8_t* c4Header, const ModConfig& cfg, C4Backup& outBackup) {
     if (!c4Header) return false;
     const uint32_t count = detail::ReadField<uint32_t>(c4Header + 4);

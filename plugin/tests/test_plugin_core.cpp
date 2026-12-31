@@ -916,6 +916,52 @@ bool test_dragon_flash_standalone_tables() {
     return true;
 }
 
+bool test_validate_moveset_f0_table() {
+    constexpr uint16_t minCount = 50;
+    constexpr uint16_t maxCount = 2048;
+    constexpr size_t d20Bytes = maxCount * sizeof(uint64_t);
+    constexpr size_t f0Bytes = maxCount * kF0RowStride;
+    // One buffer makes both pointer orderings deterministic on every allocator.
+    std::vector<uint8_t> storage(d20Bytes + f0Bytes + d20Bytes);
+    auto* f0Start = storage.data() + d20Bytes;
+    uint8_t moveset[0xA8]{};
+    uint8_t* start = nullptr;
+    uint16_t count = 0;
+    auto validate = [&](uint16_t rows, uint16_t capacity) {
+        write_u16(moveset + 0x98, rows);
+        write_u16(moveset + 0x9A, capacity);
+        return ValidateMovesetF0Table(moveset, minCount, maxCount, &start, &count);
+    };
+
+    // Kunimatsu regression: the D20 pointers precede the 179 F0 rows.
+    write_u64(moveset + 0x88, reinterpret_cast<uint64_t>(f0Start));
+    write_u64(moveset + 0x90, reinterpret_cast<uint64_t>(storage.data()));
+    CHECK(validate(179, 179));
+    CHECK(start == f0Start && count == 179);
+
+    // Contiguous D20 pointers immediately after the last F0 row. The
+    // unrelated field at +0xA0 can still point below the D20 array.
+    write_u64(moveset + 0x90, reinterpret_cast<uint64_t>(f0Start + f0Bytes));
+    write_u64(moveset + 0xA0, reinterpret_cast<uint64_t>(storage.data()));
+    CHECK(validate(maxCount, maxCount));
+    CHECK(start == f0Start && count == maxCount);
+    CHECK(validate(minCount, maxCount));
+    CHECK(start == f0Start && count == minCount);
+
+    CHECK(!validate(179, 178));
+    CHECK(start == f0Start && count == 179); // Still available for primary-slot diagnostics.
+    CHECK(!validate(179, maxCount + 1));
+    CHECK(!validate(minCount - 1, minCount));
+    CHECK(!validate(maxCount + 1, maxCount + 1));
+    CHECK(!ValidateMovesetF0Table(nullptr, minCount, maxCount, &start, &count));
+    write_u64(moveset + 0x88, 0);
+    CHECK(!validate(179, 179));
+    write_u64(moveset + 0x88, reinterpret_cast<uint64_t>(f0Start));
+    write_u64(moveset + 0x90, 0);
+    CHECK(!validate(179, 179));
+    return true;
+}
+
 bool test_godai_rinten_helpers() {
     const ModConfig cfg{};
     CHECK(cfg.godaiEntryStartFrame == 14 && cfg.godaiStartupSpeedPct == 240);
@@ -1989,6 +2035,7 @@ int main() {
         {"test_dragon_flash_and_ashina_c4", test_dragon_flash_and_ashina_c4},
         {"test_dragon_flash_patch_helpers", test_dragon_flash_patch_helpers},
         {"test_dragon_flash_standalone_tables", test_dragon_flash_standalone_tables},
+        {"test_validate_moveset_f0_table", test_validate_moveset_f0_table},
         {"test_godai_rinten_helpers", test_godai_rinten_helpers},
         {"test_ashina_ichimonji_helpers", test_ashina_ichimonji_helpers},
         {"test_compute_behind_target_transform", test_compute_behind_target_transform},
